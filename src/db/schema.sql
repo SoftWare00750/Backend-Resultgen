@@ -310,6 +310,13 @@ ALTER TABLE students    ADD COLUMN IF NOT EXISTS school_id  UUID REFERENCES scho
 ALTER TABLE students    ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
 ALTER TABLE students    ADD COLUMN IF NOT EXISTS photo_url  TEXT;
 ALTER TABLE results     ADD COLUMN IF NOT EXISTS school_id  UUID REFERENCES schools(id) ON DELETE CASCADE;
+
+-- Report-sheet extras the result form collects but that previously had no
+-- column to live in (so they were silently dropped on save): gender, dob,
+-- height, weight, favColor, classSize, gradingScaleVariant and the
+-- Pre-School / Nursery checklist + rated domains. Storing them lets a
+-- teacher re-open and edit a result without losing any of it.
+ALTER TABLE results     ADD COLUMN IF NOT EXISTS report_extras JSONB NOT NULL DEFAULT '{}';
 ALTER TABLE results     ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
 ALTER TABLE sessions    ADD COLUMN IF NOT EXISTS school_id  UUID REFERENCES schools(id) ON DELETE CASCADE;
 ALTER TABLE school_info ADD COLUMN IF NOT EXISTS school_id  UUID REFERENCES schools(id) ON DELETE CASCADE;

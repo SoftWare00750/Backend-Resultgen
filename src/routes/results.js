@@ -8,6 +8,45 @@ const { isUuid } = require("../utils/isUuid");
 
 router.use(authenticate);
 
+/**
+ * `reportExtras` carries the report-sheet fields that have no dedicated
+ * column (gender, dob, height, weight, favColor, classSize,
+ * gradingScaleVariant, Pre-School checklist, Nursery rated domains). It must
+ * be a plain object of reasonable size.
+ * Returns { value } on success (value may be undefined = "not provided") or
+ * { error } on failure.
+ */
+function parseReportExtras(raw) {
+  if (raw === undefined) return { value: undefined };
+  if (raw === null) return { value: {} };
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    return { error: "reportExtras must be an object" };
+  }
+  if (JSON.stringify(raw).length > 200000) {
+    return { error: "reportExtras is too large" };
+  }
+  return { value: raw };
+}
+
+/** Validates the subjects array sent when creating / editing a result. */
+function validateSubjects(subjects) {
+  if (!Array.isArray(subjects)) return "subjects must be a list";
+  for (const s of subjects) {
+    if (!s || typeof s.name !== "string" || !s.name.trim()) {
+      return "Every subject needs a name";
+    }
+    const score = Number(s.score);
+    if (!Number.isFinite(score) || score < 0 || score > 100) {
+      return `Invalid score for "${s.name}" — scores must be between 0 and 100`;
+    }
+  }
+  const names = subjects.map((s) => s.name.trim().toLowerCase());
+  if (new Set(names).size !== names.length) {
+    return "The same subject appears more than once";
+  }
+  return null;
+}
+
 async function recalcPositions(schoolId, className, term, session, resultType) {
   const { rows } = await query(
     `SELECT id, average_score FROM results
@@ -108,7 +147,7 @@ router.post(
       studentId, studentName, admissionNumber, class: className,
       term, session, resultType, subjects = [],
       teacherComment, principalComment, attendance, affectiveDomain,
-      psychomotorSkills, house, club, age,
+      psychomotorSkills, house, club, age, reportExtras,
     } = req.body;
 
     if (!studentId || !className || !term || !session || !resultType) {
@@ -140,6 +179,12 @@ router.post(
       });
     }
 
+    const subjectsError = validateSubjects(subjects);
+    if (subjectsError) return res.status(400).json({ error: subjectsError });
+    const extras = parseReportExtras(reportExtras);
+    if (extras.error) return res.status(400).json({ error: extras.error });
+    const reportExtrasValue = extras.value || {};
+
     const totalScore = subjects.reduce((sum, s) => sum + (Number(s.score) || 0), 0);
     const averageScore = subjects.length ? totalScore / subjects.length : 0;
     const { grade } = calculateGrade(averageScore);
@@ -151,8 +196,9 @@ router.post(
         `INSERT INTO results
           (student_id, student_name, admission_number, class, term, session, result_type,
            subjects, total_score, average_score, overall_grade, teacher_comment, principal_comment,
-           published, attendance, affective_domain, psychomotor_skills, house, club, age, created_by, school_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,FALSE,$14,$15,$16,$17,$18,$19,$20,$21)
+           published, attendance, affective_domain, psychomotor_skills, house, club, age, created_by, school_id,
+           report_extras)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,FALSE,$14,$15,$16,$17,$18,$19,$20,$21,$22)
          RETURNING *`,
         [
           studentId, studentName, admissionNumber, className, term, session, resultType,
@@ -161,6 +207,7 @@ router.post(
           JSON.stringify(attendanceData),
           JSON.stringify(affectiveDomain || {}), JSON.stringify(psychomotorSkills || {}),
           house || null, club || null, age || null, req.user.id, req.user.schoolId,
+          JSON.stringify(reportExtrasValue),
         ]
       );
       insertedId = rows[0].id;
@@ -199,6 +246,7 @@ router.post(
         age: age || null,
         created_by: req.user.id,
         school_id: req.user.schoolId,
+        report_extras: reportExtrasValue,
       });
       return res.status(201).json(fallbackRow);
     }
@@ -235,8 +283,22 @@ router.patch(
     }
     if (!existing) return res.status(404).json({ error: "Result not found" });
 
+    // Teachers can only edit/publish results they created (the same scope the
+    // GET route applies to them); admins can edit any result in their school.
+    if (req.user.role === "teacher" && existing.created_by !== req.user.id) {
+      return res.status(403).json({ error: "You can only edit results that you created" });
+    }
+
     const { subjects, teacherComment, principalComment, published,
-            attendance, affectiveDomain, psychomotorSkills, house, club, age } = req.body;
+            attendance, affectiveDomain, psychomotorSkills, house, club, age,
+            reportExtras } = req.body;
+
+    if (subjects !== undefined) {
+      const subjectsError = validateSubjects(subjects);
+      if (subjectsError) return res.status(400).json({ error: subjectsError });
+    }
+    const extras = parseReportExtras(reportExtras);
+    if (extras.error) return res.status(400).json({ error: extras.error });
 
     if (isOverflowRow) {
       let totalScore = existing.total_score;
@@ -261,6 +323,7 @@ router.patch(
         house: house !== undefined ? house : existing.house,
         club: club !== undefined ? club : existing.club,
         age: age !== undefined ? age : existing.age,
+        report_extras: extras.value !== undefined ? extras.value : existing.report_extras,
       });
       return res.json(updated);
     }
@@ -290,15 +353,18 @@ router.patch(
          psychomotor_skills = COALESCE($10, psychomotor_skills),
          house = COALESCE($11, house),
          club = COALESCE($12, club),
-         age = COALESCE($13, age)
-       WHERE id = $14 RETURNING *`,
+         age = COALESCE($13, age),
+         report_extras = COALESCE($14::jsonb, report_extras)
+       WHERE id = $15 AND school_id = $16 RETURNING *`,
       [
         subjects ? JSON.stringify(subjects) : null, totalScore, averageScore, overallGrade,
         teacherComment, principalComment, published,
         attendance ? JSON.stringify(attendance) : null,
         affectiveDomain ? JSON.stringify(affectiveDomain) : null,
         psychomotorSkills ? JSON.stringify(psychomotorSkills) : null,
-        house, club, age, req.params.id,
+        house, club, age,
+        extras.value !== undefined ? JSON.stringify(extras.value) : null,
+        req.params.id, req.user.schoolId,
       ]
     );
 

@@ -7,6 +7,56 @@ const { isUuid } = require("../utils/isUuid");
 
 router.use(authenticate);
 
+// ── Photo validation ────────────────────────────────────────────────────────
+// Accepts ANY image type: a base64 data URL with any `image/*` MIME type
+// (jpeg, png, webp, gif, avif, heic, tiff, bmp, svg, ...) or an http(s) URL.
+// The teacher portal normalises uploads to a small JPEG before sending, but
+// the API itself no longer cares which image format a client uses; it only
+// rejects things that clearly aren't an image, or are unreasonably large.
+const MAX_PHOTO_CHARS = 1_000_000; // ~750 KB of image data once base64-decoded
+const DATA_IMAGE_RE = /^data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+$/i;
+const HTTP_URL_RE = /^https?:\/\/\S+$/i;
+
+/** Returns an error message, or null if the photo value is acceptable. */
+function validatePhoto(photoUrl) {
+  if (photoUrl === undefined || photoUrl === null || photoUrl === "") return null;
+  if (typeof photoUrl !== "string") return "The photo must be sent as an image data URL or a link.";
+  if (photoUrl.length > MAX_PHOTO_CHARS) {
+    return "This photo is too large to store. Please choose a smaller image.";
+  }
+  if (!DATA_IMAGE_RE.test(photoUrl) && !HTTP_URL_RE.test(photoUrl)) {
+    return "The photo is not a valid image. Please choose an image file and try again.";
+  }
+  return null;
+}
+
+/** 'YYYY-MM-DD' (what <input type="date"> sends). Returns an error message or null. */
+function validateDob(dateOfBirth) {
+  if (dateOfBirth === undefined || dateOfBirth === null || dateOfBirth === "") return null;
+  if (typeof dateOfBirth !== "string" || !/^\d{4}-\d{2}-\d{2}/.test(dateOfBirth) ||
+      Number.isNaN(Date.parse(dateOfBirth.slice(0, 10)))) {
+    return "Date of birth must be a valid date (YYYY-MM-DD).";
+  }
+  return null;
+}
+
+/**
+ * A student may only be linked to a parent/guardian account that registered
+ * under the SAME school (i.e. with a registration code issued by this
+ * school's admin). Returns an error message, or null if the link is fine.
+ */
+async function checkParentLink(parentId, schoolId) {
+  if (!parentId) return null;
+  if (!isUuid(parentId)) return "The selected parent/guardian is not valid.";
+  const { rows } = await query(
+    "SELECT 1 FROM users WHERE id = $1 AND school_id = $2 AND role = 'parent' AND deleted_at IS NULL",
+    [parentId, schoolId]
+  );
+  return rows.length
+    ? null
+    : "That parent/guardian is not registered under your school. Ask them to register with the parent registration code from your admin.";
+}
+
 // GET /api/students  (?class=, ?parentId=) — scoped by role and school
 router.get(
   "/",
@@ -82,7 +132,16 @@ router.post(
       return res.status(400).json({ error: "name, admissionNumber and class are required" });
     }
 
+    const photoError = validatePhoto(photoUrl);
+    if (photoError) return res.status(400).json({ error: photoError });
+    const dobError = validateDob(dateOfBirth);
+    if (dobError) return res.status(400).json({ error: dobError });
+
     const finalParentId = req.user.role === "parent" ? req.user.id : parentId;
+    if (req.user.role !== "parent") {
+      const parentError = await checkParentLink(finalParentId, req.user.schoolId);
+      if (parentError) return res.status(400).json({ error: parentError });
+    }
 
     try {
       const { rows } = await query(
@@ -116,6 +175,8 @@ router.post(
 );
 
 // PATCH /api/students/:id
+//   - parentId: admins/teachers may (re)link or unlink (null / "") the parent.
+//   - photoUrl: omit to keep the current photo, send "" to remove it.
 router.patch(
   "/:id",
   asyncHandler(async (req, res) => {
@@ -125,22 +186,41 @@ router.patch(
 
     const {
       name, class: className, dateOfBirth, gender,
-      guardianName, guardianPhone, address, photoUrl,
+      guardianName, guardianPhone, address, photoUrl, parentId,
     } = req.body;
+
+    const photoError = validatePhoto(photoUrl);
+    if (photoError) return res.status(400).json({ error: photoError });
+    const dobError = validateDob(dateOfBirth);
+    if (dobError) return res.status(400).json({ error: dobError });
+
+    // Parents can edit their own ward's details but never re-assign who the
+    // student belongs to; only the school's admin/teachers can do that.
+    const parentProvided =
+      req.user.role !== "parent" && Object.prototype.hasOwnProperty.call(req.body, "parentId");
+    const newParentId = parentProvided ? (parentId || null) : null;
+    if (parentProvided) {
+      const parentError = await checkParentLink(newParentId, req.user.schoolId);
+      if (parentError) return res.status(400).json({ error: parentError });
+    }
 
     const { rows } = await query(
       `UPDATE students SET
          name = COALESCE($1, name),
          class = COALESCE($2, class),
-         date_of_birth = COALESCE($3, date_of_birth),
+         -- The edit form always sends the DOB field; "" means the teacher cleared it.
+         -- (Previously "" reached Postgres as a date and made EVERY edit of a
+         -- student without a recorded birthday fail with a 500.)
+         date_of_birth = CASE WHEN $3::text = '' THEN NULL ELSE COALESCE($3::text::date, date_of_birth) END,
          gender = COALESCE($4, gender),
          guardian_name = COALESCE($5, guardian_name),
          guardian_phone = COALESCE($6, guardian_phone),
          address = COALESCE($7, address),
-         photo_url = COALESCE($8, photo_url)
+         photo_url = CASE WHEN $8::text = '' THEN NULL ELSE COALESCE($8::text, photo_url) END,
+         parent_id = CASE WHEN $11::boolean THEN $12::uuid ELSE parent_id END
        WHERE id = $9 AND school_id = $10 RETURNING *`,
       [name, className, dateOfBirth, gender, guardianName, guardianPhone, address, photoUrl,
-       req.params.id, req.user.schoolId]
+       req.params.id, req.user.schoolId, parentProvided, newParentId]
     );
     if (rows[0]) return res.json(rows[0]);
 
@@ -150,12 +230,13 @@ router.patch(
         const updated = await overflow.students.update(req.params.id, {
           name: name !== undefined ? name : existing.name,
           class: className !== undefined ? className : existing.class,
-          date_of_birth: dateOfBirth !== undefined ? dateOfBirth : existing.date_of_birth,
+          date_of_birth: dateOfBirth !== undefined ? (dateOfBirth || null) : existing.date_of_birth,
           gender: gender !== undefined ? gender : existing.gender,
           guardian_name: guardianName !== undefined ? guardianName : existing.guardian_name,
           guardian_phone: guardianPhone !== undefined ? guardianPhone : existing.guardian_phone,
           address: address !== undefined ? address : existing.address,
-          photo_url: photoUrl !== undefined ? photoUrl : existing.photo_url,
+          photo_url: photoUrl === "" ? null : (photoUrl !== undefined ? photoUrl : existing.photo_url),
+          parent_id: parentProvided ? newParentId : existing.parent_id,
         });
         return res.json(updated);
       }

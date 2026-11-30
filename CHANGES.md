@@ -159,3 +159,27 @@ directly instead of re-parsing it.
   confusing downstream error.
 - Backend now logs Paystack configuration status on boot alongside the Gmail
   status (see above).
+
+## Teacher portal: photos, parent linking, result editing
+Backend (`Backend-Resultgen`):
+- **`GET /api/users/parents`** (admin + teacher) — lists parents/guardians whose `school_id`
+  matches the caller's, i.e. everyone who registered with this school's parent registration
+  code. The teacher "Parent/Guardian" dropdown previously called the admin-only `GET /api/users`,
+  got a 403 and (errors were swallowed) showed an empty list.
+- **Students** (`routes/students.js`)
+  - Photos: any `data:image/*;base64,…` type (or an http(s) URL) is accepted; non-images and
+    >~750 KB return a clean 400. `PATCH` with `photoUrl: ""` removes the photo.
+  - `POST`/`PATCH` validate that `parentId` is a parent account of the SAME school (400 otherwise);
+    `PATCH` can now (re)link or unlink the parent (admin/teacher only — parents cannot reassign).
+  - **Bug fix:** `PATCH` with a blank date of birth (what the edit form always sends for a student
+    without one) crashed with a 500 (`invalid input syntax for type date: ""`), so such students
+    could not be edited at all. A blank DOB now clears it; an invalid one returns 400.
+- **Results** (`routes/results.js`)
+  - New JSONB column `results.report_extras` (auto-migrated at boot) stores the fields the result
+    form collects but that had no column and were silently dropped: gender, dob, height, weight,
+    favColor, classSize, gradingScaleVariant, Pre-School checklist, Nursery rated domains. Needed
+    so a saved result can be re-opened and edited without losing them (and they now reach the PDF).
+  - `subjects` are validated on create/edit (name required, score 0-100, no duplicates).
+  - `PATCH` is restricted to results the teacher created (admins: any in their school), mirroring
+    what `GET` already shows a teacher. Editing recalculates total/average/grade and class positions.
+- Google Sheets overflow: `results` tabs gain one trailing `report_extras` column (existing tabs keep working).

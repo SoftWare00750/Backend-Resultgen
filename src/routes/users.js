@@ -23,6 +23,31 @@ router.get(
   })
 );
 
+// GET /api/users/parents  (admin or teacher — scoped to their own school)
+//
+// Lists the parents/guardians who registered under the SAME admin as the
+// caller, i.e. everyone who signed up with a parent registration code issued
+// by this school (registration copies the code's school_id onto the new
+// user). Teachers need this to link a student to a parent/guardian, but they
+// are not allowed to call the admin-only GET /api/users, which previously
+// made the "Parent/Guardian" dropdown on the teacher portal silently empty.
+// Only the fields needed to pick and recognise a parent are returned.
+router.get(
+  "/parents",
+  requireRole("admin", "teacher"),
+  asyncHandler(async (req, res) => {
+    if (!req.user.schoolId) return res.json([]);
+    const { rows } = await query(
+      `SELECT id, name, email, phone, role, school_id, created_at
+         FROM users
+        WHERE school_id = $1 AND role = 'parent' AND deleted_at IS NULL
+        ORDER BY name ASC`,
+      [req.user.schoolId]
+    );
+    res.json(rows);
+  })
+);
+
 // DELETE /api/users/:id (admin only, own school, cannot delete self)
 // This is a real, permanent delete performed by the school's own admin.
 router.delete(

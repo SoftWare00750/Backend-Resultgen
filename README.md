@@ -85,6 +85,7 @@ requires `Authorization: Bearer <token>` (JWT issued at login/register).
 | POST   | `/auth/login`                       | public                  | Login, returns JWT + user          |
 | GET    | `/auth/me`                          | any                      | Current user profile               |
 | GET    | `/users`                            | admin                    | List all users                     |
+| GET    | `/users/parents`                    | admin/teacher            | Parents registered under the caller's school (same admin) |
 | DELETE | `/users/:id`                        | admin                    | Delete a user                      |
 | PATCH  | `/users/:id`                        | admin or self            | Update name/phone/signature        |
 | GET    | `/auth-codes`                       | admin                    | List auth codes                    |
@@ -97,7 +98,7 @@ requires `Authorization: Bearer <token>` (JWT issued at login/register).
 | GET    | `/students`                         | any (scoped)             | List students                      |
 | GET    | `/students/check-admission/:no`     | any                      | Check admission number uniqueness  |
 | POST   | `/students`                         | admin/teacher/parent     | Create student                     |
-| PATCH  | `/students/:id`                     | any                      | Update student                     |
+| PATCH  | `/students/:id`                     | any                      | Update student (admin/teacher may re-link `parentId`; send `photoUrl: ""` to remove the photo, `dateOfBirth: ""` to clear it) |
 | DELETE | `/students/:id`                     | any                      | Delete student                     |
 | GET    | `/results`                          | any (scoped)             | List results (filters: studentId, class, term, session) |
 | POST   | `/results`                          | admin/teacher            | Create result (auto grade + position) |
