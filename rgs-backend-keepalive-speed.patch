@@ -1,0 +1,540 @@
+diff --git a/.github/workflows/keep-alive.yml b/.github/workflows/keep-alive.yml
+new file mode 100644
+index 0000000..fc2ad63
+--- /dev/null
++++ b/.github/workflows/keep-alive.yml
+@@ -0,0 +1,27 @@
++# External pinger: wakes the Render service if it has spun down and keeps it
++# warm. A self-ping inside the app cannot wake a sleeping instance, so this
++# complements src/utils/keepAlive.js. GitHub cron is best-effort (runs can be
++# delayed several minutes) — for stricter timing also add UptimeRobot or
++# cron-job.org pointed at the same URL.
++name: Keep Render backend awake
++
++on:
++  schedule:
++    - cron: "*/10 * * * *"
++  workflow_dispatch:
++
++jobs:
++  ping:
++    runs-on: ubuntu-latest
++    timeout-minutes: 3
++    steps:
++      - name: Ping /health (retry to ride out a cold start)
++        run: |
++          URL="${{ vars.BACKEND_URL || 'https://backend-resultgen.onrender.com' }}/health"
++          for i in 1 2 3 4 5; do
++            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 60 "$URL" || echo 000)
++            echo "attempt $i: HTTP $code"
++            [ "$code" = "200" ] && exit 0
++            sleep 15
++          done
++          exit 1
+diff --git a/env.example b/env.example
+index 00d1c96..6297faf 100644
+--- a/env.example
++++ b/env.example
+@@ -15,6 +15,17 @@ PGDATABASE=rgs_db
+ PGUSER=rgs_user
+ PGPASSWORD=rgs_password
+ 
++# Performance / keep-alive (all optional)
++# Max Postgres connections held by this process (default 10).
++PG_POOL_MAX=10
++# Self-ping so Render's free tier doesn't spin down after 15 min idle.
++# On Render, RENDER_EXTERNAL_URL is set automatically; otherwise set the URL.
++KEEP_ALIVE_ENABLED=true
++KEEP_ALIVE_URL=https://backend-resultgen.onrender.com/health
++KEEP_ALIVE_INTERVAL_MIN=4
++# Seconds to cache Google Sheets overflow reads (ms). Default 15000.
++SHEETS_CACHE_TTL_MS=15000
++
+ # CORS - the URL of the Next.js frontend
+ CLIENT_ORIGIN=http://localhost:3000
+ 
+diff --git a/package-lock.json b/package-lock.json
+index 8b6575c..37a2c8d 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -9,6 +9,7 @@
+       "version": "1.0.0",
+       "dependencies": {
+         "bcryptjs": "^2.4.3",
++        "compression": "^1.8.2",
+         "cors": "^2.8.5",
+         "dotenv": "^16.4.5",
+         "express": "^4.19.2",
+@@ -310,6 +311,50 @@
+       "integrity": "sha512-dOy+3AuW3a2wNbZHIuMZpTcgjGuLU/uBL/ubcZF9OXbDo8ff4O8yVp5Bf0efS8uEoYo5q4Fx7dY9OgQGXgAsQA==",
+       "license": "MIT"
+     },
++    "node_modules/compressible": {
++      "version": "2.0.18",
++      "resolved": "https://registry.npmjs.org/compressible/-/compressible-2.0.18.tgz",
++      "integrity": "sha512-AF3r7P5dWxL8MxyITRMlORQNaOA2IkAFaTr4k7BUumjPtRpGDTZpl0Pb1XCO6JeDCBdp126Cgs9sMxqSjgYyRg==",
++      "license": "MIT",
++      "dependencies": {
++        "mime-db": ">= 1.43.0 < 2"
++      },
++      "engines": {
++        "node": ">= 0.6"
++      }
++    },
++    "node_modules/compression": {
++      "version": "1.8.2",
++      "resolved": "https://registry.npmjs.org/compression/-/compression-1.8.2.tgz",
++      "integrity": "sha512-o8vI5RE5A6EVVOd9o41jKp41aJom+QTEO/Bx8MYNjexMo/Bv2WOjUfZr+aL0WnYSgymUy6zeguqLTsIhV0gMvQ==",
++      "license": "MIT",
++      "dependencies": {
++        "bytes": "3.1.2",
++        "compressible": "~2.0.18",
++        "debug": "2.6.9",
++        "destroy": "1.2.0",
++        "negotiator": "~0.6.4",
++        "on-headers": "~1.1.0",
++        "safe-buffer": "5.2.1",
++        "vary": "~1.1.2"
++      },
++      "engines": {
++        "node": ">= 0.8.0"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/express"
++      }
++    },
++    "node_modules/compression/node_modules/negotiator": {
++      "version": "0.6.4",
++      "resolved": "https://registry.npmjs.org/negotiator/-/negotiator-0.6.4.tgz",
++      "integrity": "sha512-myRT3DiWPHqho5PrJaIRyaMv2kgYf0mUVgBNOYMuCH5Ki1yEiQaf/ZJuQ62nvpc44wL5WDbTX7yGJi1Neevw8w==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 0.6"
++      }
++    },
+     "node_modules/content-disposition": {
+       "version": "0.5.4",
+       "resolved": "https://registry.npmjs.org/content-disposition/-/content-disposition-0.5.4.tgz",
+@@ -1515,6 +1560,15 @@
+         "node": ">= 0.8"
+       }
+     },
++    "node_modules/on-headers": {
++      "version": "1.1.0",
++      "resolved": "https://registry.npmjs.org/on-headers/-/on-headers-1.1.0.tgz",
++      "integrity": "sha512-737ZY3yNnXy37FHkQxPzt4UZ2UWPWiCZWLvFZ4fu5cueciegX0zGPnrlY6bwRg4FdQOe9YU8MkmJwGhoMybl8A==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 0.8"
++      }
++    },
+     "node_modules/package-json-from-dist": {
+       "version": "1.0.1",
+       "resolved": "https://registry.npmjs.org/package-json-from-dist/-/package-json-from-dist-1.0.1.tgz",
+diff --git a/package.json b/package.json
+index a97bdba..d05554c 100644
+--- a/package.json
++++ b/package.json
+@@ -12,6 +12,7 @@
+   },
+   "dependencies": {
+     "bcryptjs": "^2.4.3",
++    "compression": "^1.8.2",
+     "cors": "^2.8.5",
+     "dotenv": "^16.4.5",
+     "express": "^4.19.2",
+diff --git a/src/db/migrate.js b/src/db/migrate.js
+index 5e5065b..e1e49d9 100644
+--- a/src/db/migrate.js
++++ b/src/db/migrate.js
+@@ -1,6 +1,7 @@
+ require("dotenv").config();
+ const fs = require("fs");
+ const path = require("path");
++const crypto = require("crypto");
+ const { pool } = require("./pool");
+ 
+ /**
+@@ -115,12 +116,31 @@ function splitSqlStatements(sql) {
+ // on the ALTER TYPE ... ADD VALUE / use-new-enum-value-later sequence in this
+ // schema and was the actual cause of `relation "schools" does not exist`
+ // (see the big comment above for the full mechanism).
+-async function runMigrations() {
++async function runMigrations({ force = false } = {}) {
+   const sql = fs.readFileSync(path.join(__dirname, "schema.sql"), "utf8");
++  const hash = crypto.createHash("sha256").update(sql).digest("hex");
++
++  // Fast path: schema.sql is ~450 lines / dozens of statements, each a
++  // network round-trip to Postgres. If the file is byte-identical to the one
++  // last applied, skip all of it — this removes most of the cold-start time.
++  await pool.query(
++    "CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())"
++  );
++  if (!force) {
++    const { rows } = await pool.query("SELECT value FROM schema_meta WHERE key = 'schema_sql_sha256'");
++    if (rows[0] && rows[0].value === hash) return { skipped: true };
++  }
++
+   const statements = splitSqlStatements(sql);
+   for (const statement of statements) {
+     await pool.query(statement);
+   }
++  await pool.query(
++    `INSERT INTO schema_meta (key, value) VALUES ('schema_sql_sha256', $1)
++     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
++    [hash]
++  );
++  return { skipped: false };
+ }
+ 
+ // Only run as a standalone script (`npm run migrate`) — when required from
+@@ -130,7 +150,7 @@ if (require.main === module) {
+   (async () => {
+     console.log("Running migration against database...");
+     try {
+-      await runMigrations();
++      await runMigrations({ force: true });
+       console.log("✅ Schema created/updated successfully.");
+     } catch (err) {
+       console.error("❌ Migration failed:", err.message);
+diff --git a/src/db/pool.js b/src/db/pool.js
+index 8b43c5c..f671acd 100644
+--- a/src/db/pool.js
++++ b/src/db/pool.js
+@@ -49,9 +49,15 @@ function createPool() {
+       ssl: {
+         rejectUnauthorized: false,
+       },
+-      max: 5,
+-      idleTimeoutMillis: 30000,
++      // Pool size is tunable. Bigger than the old 5 so concurrent requests
++      // don't queue; stay well under your Postgres plan's connection limit.
++      max: parseInt(process.env.PG_POOL_MAX || "10", 10),
++      // Keep idle connections for 5 min (was 30s) so requests don't keep
++      // paying a fresh TCP+TLS handshake to Postgres after short lulls.
++      idleTimeoutMillis: 300000,
+       connectionTimeoutMillis: 10000,
++      keepAlive: true,
++      keepAliveInitialDelayMillis: 10000,
+     });
+   }
+ 
+diff --git a/src/routes/results.js b/src/routes/results.js
+index e1f9f4e..23be203 100644
+--- a/src/routes/results.js
++++ b/src/routes/results.js
+@@ -9,16 +9,21 @@ const { isUuid } = require("../utils/isUuid");
+ router.use(authenticate);
+ 
+ async function recalcPositions(schoolId, className, term, session, resultType) {
+-  const { rows } = await query(
+-    `SELECT id, average_score FROM results
+-     WHERE school_id = $1 AND class = $2 AND term = $3 AND session = $4 AND result_type = $5
+-       AND deleted_at IS NULL
+-     ORDER BY average_score DESC NULLS LAST`,
++  // One statement instead of 1 SELECT + N sequential UPDATEs (a class of 40
++  // students used to cost 41 round-trips). Same ordering as before: highest
++  // average first, NULL averages last; ties keep a stable order via id.
++  await query(
++    `UPDATE results r
++        SET position = ranked.pos
++       FROM (
++         SELECT id, ROW_NUMBER() OVER (ORDER BY average_score DESC NULLS LAST, id) AS pos
++           FROM results
++          WHERE school_id = $1 AND class = $2 AND term = $3 AND session = $4
++            AND result_type = $5 AND deleted_at IS NULL
++       ) ranked
++      WHERE r.id = ranked.id AND r.position IS DISTINCT FROM ranked.pos`,
+     [schoolId, className, term, session, resultType]
+   );
+-  for (let i = 0; i < rows.length; i++) {
+-    await query("UPDATE results SET position = $1 WHERE id = $2", [i + 1, rows[i].id]);
+-  }
+ }
+ 
+ // GET /api/results (?studentId=, ?class=, ?term=, ?session=, ?publishedOnly=true) — scoped by role + school
+diff --git a/src/server.js b/src/server.js
+index c7f4292..8947f28 100644
+--- a/src/server.js
++++ b/src/server.js
+@@ -1,8 +1,10 @@
+ require("dotenv").config();
+ const express = require("express");
+ const cors = require("cors");
++const compression = require("compression");
+ const { runMigrations } = require("./db/migrate");
+ const { seedCentralAdmins } = require("./db/seed");
++const { startKeepAlive } = require("./utils/keepAlive");
+ 
+ const authRoutes = require("./routes/auth");
+ const userRoutes = require("./routes/users");
+@@ -19,6 +21,14 @@ const centralAdminRoutes = require("./routes/centralAdmin");
+ 
+ const app = express();
+ 
++// Render sits behind a proxy; trusting it gives correct req.ip / protocol.
++app.set("trust proxy", 1);
++app.disable("x-powered-by");
++
++// gzip/deflate JSON responses (results/students lists compress ~5-10x),
++// which is the biggest win on slow mobile connections.
++app.use(compression({ threshold: 1024 }));
++
+ // Allow multiple origins: the env var + common Vercel preview patterns
+ const allowedOrigins = new Set(
+   (process.env.CLIENT_ORIGIN || "")
+@@ -59,6 +69,12 @@ app.use(
+   })
+ );
+ 
++// Boot-state: the HTTP server starts listening immediately and flips this
++// once migrations finish (see start() below).
++let isReady = false;
++let markReady;
++const readyPromise = new Promise((resolve) => (markReady = resolve));
++
+ // Root route — confirms the API is live
+ app.get("/", (req, res) => {
+   res.json({
+@@ -70,10 +86,27 @@ app.get("/", (req, res) => {
+   });
+ });
+ 
++// Cheap liveness probe — answers immediately, even while migrations are
++// still running, so Render / pingers never see a timeout during boot.
+ app.get("/health", (req, res) =>
+-  res.json({ status: "ok", time: new Date().toISOString() })
++  res.json({ status: "ok", ready: isReady, uptime: Math.round(process.uptime()), time: new Date().toISOString() })
+ );
+ 
++// Everything below needs the database schema. Requests that arrive while
++// migrations are still running wait (up to 60s) instead of failing.
++app.use(async (req, res, next) => {
++  if (isReady) return next();
++  try {
++    await Promise.race([
++      readyPromise,
++      new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 60000)),
++    ]);
++    return next();
++  } catch {
++    return res.status(503).set("Retry-After", "5").json({ error: "Server is starting up, please retry shortly" });
++  }
++});
++
+ app.use("/api/auth", authRoutes);
+ app.use("/api/users", userRoutes);
+ app.use("/api/auth-codes", authCodeRoutes);
+@@ -134,33 +167,45 @@ function logIntegrationStatus() {
+ // was never applied to the deployed database because `npm run migrate` is a
+ // separate manual step that's easy to forget after a deploy.
+ async function start() {
++  // Listen FIRST so the platform's port check passes instantly and the
++  // service can answer /health during migrations (previously a cold start
++  // could take 30s+ before the port even opened).
++  const server = app.listen(PORT, () => {
++    console.log(`🚀 RGS backend listening on http://localhost:${PORT}`);
++    logIntegrationStatus();
++  });
++  // Keep sockets open slightly longer than Render's proxy (default 60s idle)
++  // to avoid sporadic 502s on reused connections.
++  server.keepAliveTimeout = 65000;
++  server.headersTimeout = 66000;
++
+   try {
+     console.log("Running database migrations...");
+-    await runMigrations();
+-    console.log("✅ Database schema is up to date.");
++    const result = await runMigrations();
++    console.log(
++      result && result.skipped
++        ? "✅ Database schema unchanged — migrations skipped."
++        : "✅ Database schema is up to date."
++    );
+   } catch (err) {
+     console.error("❌ Database migration failed on boot:", err.message);
+     process.exit(1);
+   }
+ 
++  isReady = true;
++  markReady();
++
++  startKeepAlive();
++
++  // Seeding is idempotent and not needed to serve most requests, so it runs
++  // after the server is already accepting traffic.
+   try {
+-    // Guarantees admin@school.edu.ng and admin1@school.edu.ng (or whatever
+-    // CENTRAL_ADMIN*_EMAIL is set to) always exist, on every boot, without a
+-    // manual `npm run seed` step. Idempotent — skips accounts that already
+-    // exist, so it's safe to run on every deploy/restart.
+     console.log("Ensuring default Central Admin accounts exist...");
+     await seedCentralAdmins();
+     console.log("✅ Central Admin accounts ready.");
+   } catch (err) {
+-    // Don't crash the whole server over this — migrations already succeeded
+-    // and most of the app works without it. Log loudly so it's not missed.
+     console.error("⚠️  Central Admin auto-seed failed:", err.message);
+   }
+-
+-  app.listen(PORT, () => {
+-    console.log(`🚀 RGS backend listening on http://localhost:${PORT}`);
+-    logIntegrationStatus();
+-  });
+ }
+ 
+-start();
+\ No newline at end of file
++start();
+diff --git a/src/utils/dbOverflow.js b/src/utils/dbOverflow.js
+index 93360a3..fbd83f9 100644
+--- a/src/utils/dbOverflow.js
++++ b/src/utils/dbOverflow.js
+@@ -44,7 +44,24 @@ function isStorageFullError(err) {
+  * @param {string[]} columns Column order for that tab. Must include "id"
+  *                           and "school_id" (used for scoping/lookup).
+  */
++// Reading a whole Google Sheet is a slow external API call (often 300ms-2s)
++// that every GET /results and GET /students used to pay. Cache the rows per
++// tab for a few seconds and drop the cache on any write through this module.
++const SHEETS_CACHE_TTL_MS = parseInt(process.env.SHEETS_CACHE_TTL_MS || "15000", 10);
++
+ function resource(tabName, columns) {
++  let cache = null; // { at, promise }
++  const invalidate = () => { cache = null; };
++  const getRows = () => {
++    if (cache && Date.now() - cache.at < SHEETS_CACHE_TTL_MS) return cache.promise;
++    const promise = sheets.getAllRows(tabName, columns).catch((err) => {
++      if (cache && cache.promise === promise) cache = null; // don't cache failures
++      throw err;
++    });
++    cache = { at: Date.now(), promise };
++    return promise;
++  };
++
+   return {
+     columns,
+ 
+@@ -55,11 +72,12 @@ function resource(tabName, columns) {
+         ...data,
+       };
+       await sheets.appendRow(tabName, columns, row);
++      invalidate();
+       return { ...row, _source: "sheets_fallback" };
+     },
+ 
+     async list(schoolId, extraFilter) {
+-      const rows = await sheets.getAllRows(tabName, columns);
++      const rows = await getRows();
+       return rows
+         .filter((r) => r.school_id === schoolId)
+         .filter((r) => (extraFilter ? extraFilter(r) : true))
+@@ -78,13 +96,16 @@ function resource(tabName, columns) {
+ 
+     async update(id, patch) {
+       const merged = await sheets.updateRowByColumn(tabName, columns, "id", id, patch);
++      invalidate();
+       if (!merged) return null;
+       const { __sheetRow, ...clean } = merged;
+       return { ...clean, _source: "sheets_fallback" };
+     },
+ 
+     async remove(id) {
+-      return sheets.deleteRowByColumn(tabName, columns, "id", id);
++      const removed = await sheets.deleteRowByColumn(tabName, columns, "id", id);
++      invalidate();
++      return removed;
+     },
+   };
+ }
+diff --git a/src/utils/keepAlive.js b/src/utils/keepAlive.js
+new file mode 100644
+index 0000000..18ce2ee
+--- /dev/null
++++ b/src/utils/keepAlive.js
+@@ -0,0 +1,84 @@
++/**
++ * keepAlive.js
++ * ─────────────────────────────────────────────────────────────────────────
++ * Render's free web services spin down after ~15 minutes without inbound
++ * traffic, and the next request then pays a 30-60s cold start. This module
++ * sends a request to our OWN public URL every few minutes so Render sees
++ * regular inbound traffic and keeps the instance awake. It also runs a
++ * trivial `SELECT 1` so at least one Postgres connection stays warm.
++ *
++ * IMPORTANT LIMITATION: a self-ping can only keep an instance that is
++ * already running awake. If the service has already spun down (or is
++ * redeploying) nothing inside it can wake it. Pair this with an external
++ * pinger — see .github/workflows/keep-alive.yml (included) or UptimeRobot /
++ * cron-job.org pointed at <your-url>/health.
++ *
++ * Configuration (all optional):
++ *   KEEP_ALIVE_URL           Full URL to ping. Defaults to RENDER_EXTERNAL_URL
++ *                            (set automatically by Render) + "/health".
++ *   KEEP_ALIVE_INTERVAL_MIN  Minutes between pings. Default 4 (must be < 15).
++ *   KEEP_ALIVE_ENABLED       Set to "false" to disable. Default: enabled in
++ *                            production, disabled in local development.
++ */
++
++const { pool } = require("../db/pool");
++
++const DEFAULT_INTERVAL_MIN = 4;
++const REQUEST_TIMEOUT_MS = 15000;
++
++function resolveTarget() {
++  if (process.env.KEEP_ALIVE_URL) return process.env.KEEP_ALIVE_URL.trim();
++  if (process.env.RENDER_EXTERNAL_URL) {
++    return `${process.env.RENDER_EXTERNAL_URL.replace(/\/$/, "")}/health`;
++  }
++  return null;
++}
++
++function isEnabled() {
++  if (process.env.KEEP_ALIVE_ENABLED === "false") return false;
++  if (process.env.KEEP_ALIVE_ENABLED === "true") return true;
++  return process.env.NODE_ENV === "production" || !!process.env.RENDER;
++}
++
++async function pingOnce(url) {
++  const started = Date.now();
++  try {
++    const res = await fetch(url, {
++      method: "GET",
++      headers: { "User-Agent": "rgs-keep-alive" },
++      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
++    });
++    console.log(`💓 keep-alive ${res.status} ${url} (${Date.now() - started}ms)`);
++  } catch (err) {
++    console.warn(`💓 keep-alive request failed: ${err.message}`);
++  }
++  try {
++    await pool.query("SELECT 1");
++  } catch (err) {
++    console.warn(`💓 keep-alive DB ping failed: ${err.message}`);
++  }
++}
++
++function startKeepAlive() {
++  if (!isEnabled()) {
++    console.log("💓 Keep-alive self-ping: disabled (set KEEP_ALIVE_ENABLED=true to force on)");
++    return null;
++  }
++  const url = resolveTarget();
++  if (!url) {
++    console.warn(
++      "💓 Keep-alive self-ping: no URL — set KEEP_ALIVE_URL (e.g. https://backend-resultgen.onrender.com/health)"
++    );
++    return null;
++  }
++  const minutes = Math.min(
++    Math.max(parseFloat(process.env.KEEP_ALIVE_INTERVAL_MIN) || DEFAULT_INTERVAL_MIN, 1),
++    14
++  );
++  console.log(`💓 Keep-alive self-ping: every ${minutes} min -> ${url}`);
++  const timer = setInterval(() => pingOnce(url), minutes * 60 * 1000);
++  timer.unref(); // never block process shutdown
++  return timer;
++}
++
++module.exports = { startKeepAlive, pingOnce };

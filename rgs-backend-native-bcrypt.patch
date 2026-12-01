@@ -1,0 +1,229 @@
+diff --git a/package-lock.json b/package-lock.json
+index 37a2c8d..f6c520c 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -7,8 +7,9 @@
+     "": {
+       "name": "rgs-backend",
+       "version": "1.0.0",
++      "hasInstallScript": true,
+       "dependencies": {
+-        "bcryptjs": "^2.4.3",
++        "bcrypt": "^6.0.0",
+         "compression": "^1.8.2",
+         "cors": "^2.8.5",
+         "dotenv": "^16.4.5",
+@@ -21,6 +22,12 @@
+       },
+       "devDependencies": {
+         "nodemon": "^3.1.4"
++      },
++      "engines": {
++        "node": ">=18"
++      },
++      "optionalDependencies": {
++        "bcryptjs": "^2.4.3"
+       }
+     },
+     "node_modules/@isaacs/cliui": {
+@@ -146,11 +153,26 @@
+       ],
+       "license": "MIT"
+     },
++    "node_modules/bcrypt": {
++      "version": "6.0.0",
++      "resolved": "https://registry.npmjs.org/bcrypt/-/bcrypt-6.0.0.tgz",
++      "integrity": "sha512-cU8v/EGSrnH+HnxV2z0J7/blxH8gq7Xh2JFT6Aroax7UohdmiJJlxApMxtKfuI7z68NvvVcmR78k2LbT6efhRg==",
++      "hasInstallScript": true,
++      "license": "MIT",
++      "dependencies": {
++        "node-addon-api": "^8.3.0",
++        "node-gyp-build": "^4.8.4"
++      },
++      "engines": {
++        "node": ">= 18"
++      }
++    },
+     "node_modules/bcryptjs": {
+       "version": "2.4.3",
+       "resolved": "https://registry.npmjs.org/bcryptjs/-/bcryptjs-2.4.3.tgz",
+       "integrity": "sha512-V/Hy/X9Vt7f3BbPJEi8BdVFMByHi+jNXrYkW3huaybV/kQ0KJg0Y6PkEMbn+zeT+i+SiKZ/HMqJGIIt4LZDqNQ==",
+-      "license": "MIT"
++      "license": "MIT",
++      "optional": true
+     },
+     "node_modules/bignumber.js": {
+       "version": "9.3.1",
+@@ -1416,6 +1438,15 @@
+         "node": ">= 0.6"
+       }
+     },
++    "node_modules/node-addon-api": {
++      "version": "8.9.2",
++      "resolved": "https://registry.npmjs.org/node-addon-api/-/node-addon-api-8.9.2.tgz",
++      "integrity": "sha512-VijLXbi3UACN69I0JVXJsX4tjACjNoQDgv2gTF6sx2wWEi8tkSg2eX8p5gSIFi8z2+DL3oHmY6OyKce38SDolg==",
++      "license": "MIT",
++      "engines": {
++        "node": "^18 || ^20 || >= 21"
++      }
++    },
+     "node_modules/node-domexception": {
+       "version": "1.0.0",
+       "resolved": "https://registry.npmjs.org/node-domexception/-/node-domexception-1.0.0.tgz",
+@@ -1454,6 +1485,17 @@
+         "url": "https://opencollective.com/node-fetch"
+       }
+     },
++    "node_modules/node-gyp-build": {
++      "version": "4.8.4",
++      "resolved": "https://registry.npmjs.org/node-gyp-build/-/node-gyp-build-4.8.4.tgz",
++      "integrity": "sha512-LA4ZjwlnUblHVgq0oBF3Jl/6h/Nvs5fzBLwdEF4nuxnFdsfajde4WfxtJr3CaiH+F6ewcIB/q4jQ4UzPyid+CQ==",
++      "license": "MIT",
++      "bin": {
++        "node-gyp-build": "bin.js",
++        "node-gyp-build-optional": "optional.js",
++        "node-gyp-build-test": "build-test.js"
++      }
++    },
+     "node_modules/nodemailer": {
+       "version": "9.1.1",
+       "resolved": "https://registry.npmjs.org/nodemailer/-/nodemailer-9.1.1.tgz",
+diff --git a/package.json b/package.json
+index d05554c..55f2aaf 100644
+--- a/package.json
++++ b/package.json
+@@ -8,10 +8,13 @@
+     "start": "node src/server.js",
+     "dev": "nodemon src/server.js",
+     "migrate": "node src/db/migrate.js",
+-    "seed": "node src/db/seed.js"
++    "seed": "node src/db/seed.js",
++    "build:native": "npm rebuild bcrypt --build-from-source",
++    "check:bcrypt": "node scripts/check-bcrypt.js",
++    "postinstall": "node scripts/check-bcrypt.js || true"
+   },
+   "dependencies": {
+-    "bcryptjs": "^2.4.3",
++    "bcrypt": "^6.0.0",
+     "compression": "^1.8.2",
+     "cors": "^2.8.5",
+     "dotenv": "^16.4.5",
+@@ -24,5 +27,11 @@
+   },
+   "devDependencies": {
+     "nodemon": "^3.1.4"
++  },
++  "optionalDependencies": {
++    "bcryptjs": "^2.4.3"
++  },
++  "engines": {
++    "node": ">=18"
+   }
+ }
+diff --git a/scripts/check-bcrypt.js b/scripts/check-bcrypt.js
+new file mode 100644
+index 0000000..9f68220
+--- /dev/null
++++ b/scripts/check-bcrypt.js
+@@ -0,0 +1,20 @@
++/* Verifies the native bcrypt addon loads and benchmarks it vs bcryptjs.
++ * Runs automatically after `npm install` (never fails the install) and on
++ * demand with `npm run check:bcrypt`. */
++try {
++  const native = require("bcrypt");
++  const t = Date.now();
++  const h = native.hashSync("rgs-check", 10);
++  const ok = native.compareSync("rgs-check", h);
++  console.log(`✅ native bcrypt OK (hash+compare ${Date.now() - t}ms, verify=${ok})`);
++  if (process.argv.includes("--bench")) {
++    const js = require("bcryptjs");
++    const t2 = Date.now();
++    const hj = js.hashSync("rgs-check", 10);
++    console.log(`   bcryptjs hash: ${Date.now() - t2}ms; cross-compat: native verifies JS hash = ${native.compareSync("rgs-check", hj)}, JS verifies native hash = ${js.compareSync("rgs-check", h)}`);
++  }
++} catch (err) {
++  console.warn("⚠️  native bcrypt NOT available:", err.message.split("\n")[0]);
++  console.warn("   The app will fall back to bcryptjs. Try: npm run build:native");
++  process.exitCode = 1;
++}
+diff --git a/src/db/seed.js b/src/db/seed.js
+index 515ef6c..c2574b8 100644
+--- a/src/db/seed.js
++++ b/src/db/seed.js
+@@ -1,5 +1,5 @@
+ require("dotenv").config();
+-const bcrypt = require("bcryptjs");
++const bcrypt = require("../utils/password");
+ const { pool, query } = require("./pool");
+ const { getSubjectsByCategory } = require("../utils/subjects");
+ const { normalizeEmail } = require("../utils/normalizeEmail");
+diff --git a/src/routes/auth.js b/src/routes/auth.js
+index cc54f68..fd952df 100644
+--- a/src/routes/auth.js
++++ b/src/routes/auth.js
+@@ -1,5 +1,5 @@
+ const router = require("express").Router();
+-const bcrypt = require("bcryptjs");
++const bcrypt = require("../utils/password");
+ const jwt = require("jsonwebtoken");
+ const { query } = require("../db/pool");
+ const asyncHandler = require("../utils/asyncHandler");
+diff --git a/src/routes/centralAdmin.js b/src/routes/centralAdmin.js
+index de8a6e1..029a673 100644
+--- a/src/routes/centralAdmin.js
++++ b/src/routes/centralAdmin.js
+@@ -1,5 +1,5 @@
+ const router = require("express").Router();
+-const bcrypt = require("bcryptjs");
++const bcrypt = require("../utils/password");
+ const { query } = require("../db/pool");
+ const asyncHandler = require("../utils/asyncHandler");
+ const { normalizeEmail } = require("../utils/normalizeEmail");
+diff --git a/src/routes/passwordReset.js b/src/routes/passwordReset.js
+index ffa3024..09609dc 100644
+--- a/src/routes/passwordReset.js
++++ b/src/routes/passwordReset.js
+@@ -1,5 +1,5 @@
+ const router = require("express").Router();
+-const bcrypt = require("bcryptjs");
++const bcrypt = require("../utils/password");
+ const crypto = require("crypto");
+ const { query } = require("../db/pool");
+ const asyncHandler = require("../utils/asyncHandler");
+diff --git a/src/utils/password.js b/src/utils/password.js
+new file mode 100644
+index 0000000..2f83bf8
+--- /dev/null
++++ b/src/utils/password.js
+@@ -0,0 +1,31 @@
++/**
++ * password.js — single entry point for password hashing.
++ *
++ * Uses the NATIVE `bcrypt` addon (C++, runs on libuv's thread pool, so it is
++ * several times faster than pure-JS bcryptjs AND doesn't block the event
++ * loop while hashing). If the native binary can't be loaded for some reason
++ * (unsupported platform, failed build) it falls back to `bcryptjs`
++ * (optionalDependency) so logins never break — a warning is logged once.
++ *
++ * Hash format is identical ($2a/$2b), so every existing password hash in the
++ * database keeps working with no migration.
++ */
++let impl;
++let name;
++try {
++  impl = require("bcrypt");
++  name = "bcrypt (native)";
++} catch (err) {
++  console.warn(
++    `⚠️  Native bcrypt failed to load (${err.message.split("\n")[0]}). ` +
++      "Falling back to bcryptjs (slower). Run `npm run build:native` to fix."
++  );
++  impl = require("bcryptjs");
++  name = "bcryptjs (JS fallback)";
++}
++
++module.exports = {
++  hash: (password, rounds = 10) => impl.hash(password, rounds),
++  compare: (password, hash) => impl.compare(password, hash),
++  implementation: name,
++};
