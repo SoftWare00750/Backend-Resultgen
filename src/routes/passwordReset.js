@@ -1,5 +1,5 @@
 const router = require("express").Router();
-const bcrypt = require("bcryptjs");
+const bcrypt = require("../utils/password");
 const crypto = require("crypto");
 const { query } = require("../db/pool");
 const asyncHandler = require("../utils/asyncHandler");

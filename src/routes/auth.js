@@ -1,5 +1,5 @@
 const router = require("express").Router();
-const bcrypt = require("bcryptjs");
+const bcrypt = require("../utils/password");
 const jwt = require("jsonwebtoken");
 const { query } = require("../db/pool");
 const asyncHandler = require("../utils/asyncHandler");

@@ -1,0 +1,27 @@
+# External pinger: wakes the Render service if it has spun down and keeps it
+# warm. A self-ping inside the app cannot wake a sleeping instance, so this
+# complements src/utils/keepAlive.js. GitHub cron is best-effort (runs can be
+# delayed several minutes) — for stricter timing also add UptimeRobot or
+# cron-job.org pointed at the same URL.
+name: Keep Render backend awake
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Ping /health (retry to ride out a cold start)
+        run: |
+          URL="${{ vars.BACKEND_URL || 'https://backend-resultgen.onrender.com' }}/health"
+          for i in 1 2 3 4 5; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 60 "$URL" || echo 000)
+            echo "attempt $i: HTTP $code"
+            [ "$code" = "200" ] && exit 0
+            sleep 15
+          done
+          exit 1

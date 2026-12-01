@@ -1,8 +1,10 @@
 require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
+const compression = require("compression");
 const { runMigrations } = require("./db/migrate");
 const { seedCentralAdmins } = require("./db/seed");
+const { startKeepAlive } = require("./utils/keepAlive");
 
 const authRoutes = require("./routes/auth");
 const userRoutes = require("./routes/users");
@@ -18,6 +20,14 @@ const paymentRoutes = require("./routes/payments");
 const centralAdminRoutes = require("./routes/centralAdmin");
 
 const app = express();
+
+// Render sits behind a proxy; trusting it gives correct req.ip / protocol.
+app.set("trust proxy", 1);
+app.disable("x-powered-by");
+
+// gzip/deflate JSON responses (results/students lists compress ~5-10x),
+// which is the biggest win on slow mobile connections.
+app.use(compression({ threshold: 1024 }));
 
 // Allow multiple origins: the env var + common Vercel preview patterns
 const allowedOrigins = new Set(
@@ -59,6 +69,12 @@ app.use(
   })
 );
 
+// Boot-state: the HTTP server starts listening immediately and flips this
+// once migrations finish (see start() below).
+let isReady = false;
+let markReady;
+const readyPromise = new Promise((resolve) => (markReady = resolve));
+
 // Root route — confirms the API is live
 app.get("/", (req, res) => {
   res.json({
@@ -70,9 +86,26 @@ app.get("/", (req, res) => {
   });
 });
 
+// Cheap liveness probe — answers immediately, even while migrations are
+// still running, so Render / pingers never see a timeout during boot.
 app.get("/health", (req, res) =>
-  res.json({ status: "ok", time: new Date().toISOString() })
+  res.json({ status: "ok", ready: isReady, uptime: Math.round(process.uptime()), time: new Date().toISOString() })
 );
+
+// Everything below needs the database schema. Requests that arrive while
+// migrations are still running wait (up to 60s) instead of failing.
+app.use(async (req, res, next) => {
+  if (isReady) return next();
+  try {
+    await Promise.race([
+      readyPromise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 60000)),
+    ]);
+    return next();
+  } catch {
+    return res.status(503).set("Retry-After", "5").json({ error: "Server is starting up, please retry shortly" });
+  }
+});
 
 app.use("/api/auth", authRoutes);
 app.use("/api/users", userRoutes);
@@ -134,33 +167,45 @@ function logIntegrationStatus() {
 // was never applied to the deployed database because `npm run migrate` is a
 // separate manual step that's easy to forget after a deploy.
 async function start() {
+  // Listen FIRST so the platform's port check passes instantly and the
+  // service can answer /health during migrations (previously a cold start
+  // could take 30s+ before the port even opened).
+  const server = app.listen(PORT, () => {
+    console.log(`🚀 RGS backend listening on http://localhost:${PORT}`);
+    logIntegrationStatus();
+  });
+  // Keep sockets open slightly longer than Render's proxy (default 60s idle)
+  // to avoid sporadic 502s on reused connections.
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 66000;
+
   try {
     console.log("Running database migrations...");
-    await runMigrations();
-    console.log("✅ Database schema is up to date.");
+    const result = await runMigrations();
+    console.log(
+      result && result.skipped
+        ? "✅ Database schema unchanged — migrations skipped."
+        : "✅ Database schema is up to date."
+    );
   } catch (err) {
     console.error("❌ Database migration failed on boot:", err.message);
     process.exit(1);
   }
 
+  isReady = true;
+  markReady();
+
+  startKeepAlive();
+
+  // Seeding is idempotent and not needed to serve most requests, so it runs
+  // after the server is already accepting traffic.
   try {
-    // Guarantees admin@school.edu.ng and admin1@school.edu.ng (or whatever
-    // CENTRAL_ADMIN*_EMAIL is set to) always exist, on every boot, without a
-    // manual `npm run seed` step. Idempotent — skips accounts that already
-    // exist, so it's safe to run on every deploy/restart.
     console.log("Ensuring default Central Admin accounts exist...");
     await seedCentralAdmins();
     console.log("✅ Central Admin accounts ready.");
   } catch (err) {
-    // Don't crash the whole server over this — migrations already succeeded
-    // and most of the app works without it. Log loudly so it's not missed.
     console.error("⚠️  Central Admin auto-seed failed:", err.message);
   }
-
-  app.listen(PORT, () => {
-    console.log(`🚀 RGS backend listening on http://localhost:${PORT}`);
-    logIntegrationStatus();
-  });
 }
 
 start();

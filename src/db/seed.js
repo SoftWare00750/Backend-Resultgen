@@ -1,5 +1,5 @@
 require("dotenv").config();
-const bcrypt = require("bcryptjs");
+const bcrypt = require("../utils/password");
 const { pool, query } = require("./pool");
 const { getSubjectsByCategory } = require("../utils/subjects");
 const { normalizeEmail } = require("../utils/normalizeEmail");

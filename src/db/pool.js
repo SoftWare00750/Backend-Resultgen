@@ -49,9 +49,15 @@ function createPool() {
       ssl: {
         rejectUnauthorized: false,
       },
-      max: 5,
-      idleTimeoutMillis: 30000,
+      // Pool size is tunable. Bigger than the old 5 so concurrent requests
+      // don't queue; stay well under your Postgres plan's connection limit.
+      max: parseInt(process.env.PG_POOL_MAX || "10", 10),
+      // Keep idle connections for 5 min (was 30s) so requests don't keep
+      // paying a fresh TCP+TLS handshake to Postgres after short lulls.
+      idleTimeoutMillis: 300000,
       connectionTimeoutMillis: 10000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10000,
     });
   }
 

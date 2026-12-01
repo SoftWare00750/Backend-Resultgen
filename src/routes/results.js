@@ -48,16 +48,21 @@ function validateSubjects(subjects) {
 }
 
 async function recalcPositions(schoolId, className, term, session, resultType) {
-  const { rows } = await query(
-    `SELECT id, average_score FROM results
-     WHERE school_id = $1 AND class = $2 AND term = $3 AND session = $4 AND result_type = $5
-       AND deleted_at IS NULL
-     ORDER BY average_score DESC NULLS LAST`,
+  // One statement instead of 1 SELECT + N sequential UPDATEs (a class of 40
+  // students used to cost 41 round-trips). Same ordering as before: highest
+  // average first, NULL averages last; ties keep a stable order via id.
+  await query(
+    `UPDATE results r
+        SET position = ranked.pos
+       FROM (
+         SELECT id, ROW_NUMBER() OVER (ORDER BY average_score DESC NULLS LAST, id) AS pos
+           FROM results
+          WHERE school_id = $1 AND class = $2 AND term = $3 AND session = $4
+            AND result_type = $5 AND deleted_at IS NULL
+       ) ranked
+      WHERE r.id = ranked.id AND r.position IS DISTINCT FROM ranked.pos`,
     [schoolId, className, term, session, resultType]
   );
-  for (let i = 0; i < rows.length; i++) {
-    await query("UPDATE results SET position = $1 WHERE id = $2", [i + 1, rows[i].id]);
-  }
 }
 
 // GET /api/results (?studentId=, ?class=, ?term=, ?session=, ?publishedOnly=true) — scoped by role + school

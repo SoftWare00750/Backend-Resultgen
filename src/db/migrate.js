@@ -1,6 +1,7 @@
 require("dotenv").config();
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 const { pool } = require("./pool");
 
 /**
@@ -115,12 +116,31 @@ function splitSqlStatements(sql) {
 // on the ALTER TYPE ... ADD VALUE / use-new-enum-value-later sequence in this
 // schema and was the actual cause of `relation "schools" does not exist`
 // (see the big comment above for the full mechanism).
-async function runMigrations() {
+async function runMigrations({ force = false } = {}) {
   const sql = fs.readFileSync(path.join(__dirname, "schema.sql"), "utf8");
+  const hash = crypto.createHash("sha256").update(sql).digest("hex");
+
+  // Fast path: schema.sql is ~450 lines / dozens of statements, each a
+  // network round-trip to Postgres. If the file is byte-identical to the one
+  // last applied, skip all of it — this removes most of the cold-start time.
+  await pool.query(
+    "CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())"
+  );
+  if (!force) {
+    const { rows } = await pool.query("SELECT value FROM schema_meta WHERE key = 'schema_sql_sha256'");
+    if (rows[0] && rows[0].value === hash) return { skipped: true };
+  }
+
   const statements = splitSqlStatements(sql);
   for (const statement of statements) {
     await pool.query(statement);
   }
+  await pool.query(
+    `INSERT INTO schema_meta (key, value) VALUES ('schema_sql_sha256', $1)
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+    [hash]
+  );
+  return { skipped: false };
 }
 
 // Only run as a standalone script (`npm run migrate`) — when required from
@@ -130,7 +150,7 @@ if (require.main === module) {
   (async () => {
     console.log("Running migration against database...");
     try {
-      await runMigrations();
+      await runMigrations({ force: true });
       console.log("✅ Schema created/updated successfully.");
     } catch (err) {
       console.error("❌ Migration failed:", err.message);

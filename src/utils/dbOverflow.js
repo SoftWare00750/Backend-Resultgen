@@ -44,7 +44,24 @@ function isStorageFullError(err) {
  * @param {string[]} columns Column order for that tab. Must include "id"
  *                           and "school_id" (used for scoping/lookup).
  */
+// Reading a whole Google Sheet is a slow external API call (often 300ms-2s)
+// that every GET /results and GET /students used to pay. Cache the rows per
+// tab for a few seconds and drop the cache on any write through this module.
+const SHEETS_CACHE_TTL_MS = parseInt(process.env.SHEETS_CACHE_TTL_MS || "15000", 10);
+
 function resource(tabName, columns) {
+  let cache = null; // { at, promise }
+  const invalidate = () => { cache = null; };
+  const getRows = () => {
+    if (cache && Date.now() - cache.at < SHEETS_CACHE_TTL_MS) return cache.promise;
+    const promise = sheets.getAllRows(tabName, columns).catch((err) => {
+      if (cache && cache.promise === promise) cache = null; // don't cache failures
+      throw err;
+    });
+    cache = { at: Date.now(), promise };
+    return promise;
+  };
+
   return {
     columns,
 
@@ -55,11 +72,12 @@ function resource(tabName, columns) {
         ...data,
       };
       await sheets.appendRow(tabName, columns, row);
+      invalidate();
       return { ...row, _source: "sheets_fallback" };
     },
 
     async list(schoolId, extraFilter) {
-      const rows = await sheets.getAllRows(tabName, columns);
+      const rows = await getRows();
       return rows
         .filter((r) => r.school_id === schoolId)
         .filter((r) => (extraFilter ? extraFilter(r) : true))
@@ -78,13 +96,16 @@ function resource(tabName, columns) {
 
     async update(id, patch) {
       const merged = await sheets.updateRowByColumn(tabName, columns, "id", id, patch);
+      invalidate();
       if (!merged) return null;
       const { __sheetRow, ...clean } = merged;
       return { ...clean, _source: "sheets_fallback" };
     },
 
     async remove(id) {
-      return sheets.deleteRowByColumn(tabName, columns, "id", id);
+      const removed = await sheets.deleteRowByColumn(tabName, columns, "id", id);
+      invalidate();
+      return removed;
     },
   };
 }
