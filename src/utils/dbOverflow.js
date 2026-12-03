@@ -116,9 +116,9 @@ const results = resource("results", [
   "overall_grade", "position", "teacher_comment", "principal_comment",
   "published", "attendance", "affective_domain", "psychomotor_skills",
   "house", "club", "age", "created_by", "school_id", "created_at",
-  // Appended LAST on purpose: existing overflow tabs keep their column order,
-  // this just adds one trailing column.
-  "report_extras",
+  // Appended last: the overflow sheet reads/writes columns by position, so
+  // existing rows and the existing header row stay valid.
+  "extra_data",
 ]);
 
 const students = resource("students", [

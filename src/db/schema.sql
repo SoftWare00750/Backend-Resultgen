@@ -318,6 +318,9 @@ ALTER TABLE results     ADD COLUMN IF NOT EXISTS school_id  UUID REFERENCES scho
 -- teacher re-open and edit a result without losing any of it.
 ALTER TABLE results     ADD COLUMN IF NOT EXISTS report_extras JSONB NOT NULL DEFAULT '{}';
 ALTER TABLE results     ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+-- Report-sheet extras with no dedicated column (gender, dob, height, weight,
+-- checklists, ...). Merged on PATCH so editing a result never loses them.
+ALTER TABLE results     ADD COLUMN IF NOT EXISTS extra_data JSONB NOT NULL DEFAULT '{}';
 ALTER TABLE sessions    ADD COLUMN IF NOT EXISTS school_id  UUID REFERENCES schools(id) ON DELETE CASCADE;
 ALTER TABLE school_info ADD COLUMN IF NOT EXISTS school_id  UUID REFERENCES schools(id) ON DELETE CASCADE;
 ALTER TABLE auth_codes  ADD COLUMN IF NOT EXISTS school_id  UUID REFERENCES schools(id) ON DELETE CASCADE;
