@@ -1,0 +1,328 @@
+diff --git a/src/db/schema.sql b/src/db/schema.sql
+index 421c2bd..bc8ddad 100644
+--- a/src/db/schema.sql
++++ b/src/db/schema.sql
+@@ -311,6 +311,9 @@ ALTER TABLE students    ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+ ALTER TABLE students    ADD COLUMN IF NOT EXISTS photo_url  TEXT;
+ ALTER TABLE results     ADD COLUMN IF NOT EXISTS school_id  UUID REFERENCES schools(id) ON DELETE CASCADE;
+ ALTER TABLE results     ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
++-- Report-sheet extras with no dedicated column (gender, dob, height, weight,
++-- checklists, ...). Merged on PATCH so editing a result never loses them.
++ALTER TABLE results     ADD COLUMN IF NOT EXISTS extra_data JSONB NOT NULL DEFAULT '{}';
+ ALTER TABLE sessions    ADD COLUMN IF NOT EXISTS school_id  UUID REFERENCES schools(id) ON DELETE CASCADE;
+ ALTER TABLE school_info ADD COLUMN IF NOT EXISTS school_id  UUID REFERENCES schools(id) ON DELETE CASCADE;
+ ALTER TABLE auth_codes  ADD COLUMN IF NOT EXISTS school_id  UUID REFERENCES schools(id) ON DELETE CASCADE;
+diff --git a/src/routes/results.js b/src/routes/results.js
+index e1f9f4e..cfd0723 100644
+--- a/src/routes/results.js
++++ b/src/routes/results.js
+@@ -21,6 +21,50 @@ async function recalcPositions(schoolId, className, term, session, resultType) {
+   }
+ }
+ 
++const VALID_RESULT_TYPES = ["CAT1", "CAT2", "Examination", "Midterm"];
++const VALID_TERMS = ["First", "Second", "Third"];
++
++// Report-sheet extras that have no dedicated column (gender, DOB, height,
++// weight, checklists, ...). They are persisted in the `extra_data` JSONB
++// column. Clients may send them flat (web) or nested under `extraData`
++// (mobile) — both are accepted, and only these whitelisted keys are kept.
++const EXTRA_KEYS = [
++  "gender", "dob", "height", "weight", "favColor", "classSize", "sessionAverage",
++  "gradingScaleVariant", "checklistDomains", "ratedDomains",
++];
++
++function pickExtras(body) {
++  const nested =
++    body.extraData && typeof body.extraData === "object" && !Array.isArray(body.extraData)
++      ? body.extraData
++      : {};
++  const out = {};
++  for (const k of EXTRA_KEYS) {
++    const v = body[k] !== undefined ? body[k] : nested[k];
++    if (v !== undefined) out[k] = v;
++  }
++  return out;
++}
++
++// Returns an error message, or null when `subjects` is acceptable.
++function validateSubjects(subjects) {
++  if (!Array.isArray(subjects)) return "subjects must be an array";
++  const seen = new Set();
++  for (const s of subjects) {
++    if (!s || typeof s !== "object") return "Every subject must be an object";
++    const name = typeof s.name === "string" ? s.name.trim() : "";
++    if (!name) return "Every subject needs a name";
++    const key = name.toLowerCase();
++    if (seen.has(key)) return `Subject "${name}" appears more than once`;
++    seen.add(key);
++    const score = Number(s.score);
++    if (!Number.isFinite(score) || score < 0 || score > 100) {
++      return `Score for "${name}" must be a number between 0 and 100`;
++    }
++  }
++  return null;
++}
++
+ // GET /api/results (?studentId=, ?class=, ?term=, ?session=, ?publishedOnly=true) — scoped by role + school
+ router.get(
+   "/",
+@@ -120,7 +164,6 @@ router.post(
+     // (src/lib/validation.ts). Validating here turns a mismatch into a clear
+     // 400 instead of a raw `invalid input value for enum result_type: "..."`
+     // error bubbling up from Postgres.
+-    const VALID_RESULT_TYPES = ["CAT1", "CAT2", "Examination", "Midterm"];
+     if (!VALID_RESULT_TYPES.includes(resultType)) {
+       return res.status(400).json({
+         error: `Invalid result type "${resultType}". Must be one of: ${VALID_RESULT_TYPES.join(", ")}.`,
+@@ -151,8 +194,9 @@ router.post(
+         `INSERT INTO results
+           (student_id, student_name, admission_number, class, term, session, result_type,
+            subjects, total_score, average_score, overall_grade, teacher_comment, principal_comment,
+-           published, attendance, affective_domain, psychomotor_skills, house, club, age, created_by, school_id)
+-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,FALSE,$14,$15,$16,$17,$18,$19,$20,$21)
++           published, attendance, affective_domain, psychomotor_skills, house, club, age, created_by, school_id,
++           extra_data)
++         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,FALSE,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+          RETURNING *`,
+         [
+           studentId, studentName, admissionNumber, className, term, session, resultType,
+@@ -161,6 +205,7 @@ router.post(
+           JSON.stringify(attendanceData),
+           JSON.stringify(affectiveDomain || {}), JSON.stringify(psychomotorSkills || {}),
+           house || null, club || null, age || null, req.user.id, req.user.schoolId,
++          JSON.stringify(pickExtras(req.body)),
+         ]
+       );
+       insertedId = rows[0].id;
+@@ -199,6 +244,7 @@ router.post(
+         age: age || null,
+         created_by: req.user.id,
+         school_id: req.user.schoolId,
++        extra_data: pickExtras(req.body),
+       });
+       return res.status(201).json(fallbackRow);
+     }
+@@ -209,7 +255,14 @@ router.post(
+   })
+ );
+ 
+-// PATCH /api/results/:id  (teacher/admin only) — also used for publish/unpublish
++// PATCH /api/results/:id  (teacher/admin only)
++// Edits an existing result sheet. Used both for corrections (subjects/scores,
++// student name, admission number, class, term, session, result type,
++// comments, attendance, ratings, extras) and for publish/unpublish.
++// A teacher may only edit results they created; an admin may edit any result
++// in their school. Totals, average, grade and class positions are recomputed
++// server-side whenever the subjects (or the class/term/session/type group)
++// change, so they can never drift from the scores.
+ router.patch(
+   "/:id",
+   requireRole("admin", "teacher"),
+@@ -218,7 +271,7 @@ router.patch(
+       return res.status(404).json({ error: "Result not found" });
+     }
+     const { rows: existingRows } = await query(
+-      "SELECT * FROM results WHERE id = $1 AND school_id = $2",
++      "SELECT * FROM results WHERE id = $1 AND school_id = $2 AND deleted_at IS NULL",
+       [req.params.id, req.user.schoolId]
+     );
+     let existing = existingRows[0];
+@@ -235,20 +288,74 @@ router.patch(
+     }
+     if (!existing) return res.status(404).json({ error: "Result not found" });
+ 
+-    const { subjects, teacherComment, principalComment, published,
+-            attendance, affectiveDomain, psychomotorSkills, house, club, age } = req.body;
++    if (req.user.role === "teacher" && existing.created_by !== req.user.id) {
++      return res.status(403).json({ error: "You can only edit results that you created" });
++    }
++
++    const {
++      subjects, teacherComment, principalComment, published,
++      attendance, affectiveDomain, psychomotorSkills, house, club, age,
++      studentName, admissionNumber, class: className, term, session, resultType,
++    } = req.body;
++
++    // ── Validation ──────────────────────────────────────────────────────────
++    if (subjects !== undefined) {
++      const err = validateSubjects(subjects);
++      if (err) return res.status(400).json({ error: err });
++    }
++    if (resultType !== undefined && !VALID_RESULT_TYPES.includes(resultType)) {
++      return res.status(400).json({
++        error: `Invalid result type "${resultType}". Must be one of: ${VALID_RESULT_TYPES.join(", ")}.`,
++      });
++    }
++    if (term !== undefined && !VALID_TERMS.includes(term)) {
++      return res.status(400).json({
++        error: `Invalid term "${term}". Must be one of: ${VALID_TERMS.join(", ")}.`,
++      });
++    }
++    const textFields = { studentName, admissionNumber, class: className, session };
++    const cleanText = {};
++    for (const [key, value] of Object.entries(textFields)) {
++      if (value === undefined) continue;
++      const trimmed = typeof value === "string" ? value.trim() : "";
++      if (!trimmed) return res.status(400).json({ error: `${key} cannot be empty` });
++      cleanText[key] = trimmed;
++    }
++
++    // ── Derived values ──────────────────────────────────────────────────────
++    let totalScore = existing.total_score;
++    let averageScore = existing.average_score;
++    let overallGrade = existing.overall_grade;
++    if (subjects !== undefined) {
++      totalScore = subjects.reduce((sum, s) => sum + (Number(s.score) || 0), 0);
++      const avg = subjects.length ? totalScore / subjects.length : 0;
++      overallGrade = calculateGrade(avg).grade;
++      averageScore = avg.toFixed(2);
++    }
++
++    const next = {
++      class: cleanText.class ?? existing.class,
++      term: term ?? existing.term,
++      session: cleanText.session ?? existing.session,
++      result_type: resultType ?? existing.result_type,
++    };
++    const groupChanged =
++      next.class !== existing.class || next.term !== existing.term ||
++      next.session !== existing.session || next.result_type !== existing.result_type;
+ 
++    const extras = pickExtras(req.body);
++    const hasExtras = Object.keys(extras).length > 0;
++
++    // ── Sheets overflow row ─────────────────────────────────────────────────
+     if (isOverflowRow) {
+-      let totalScore = existing.total_score;
+-      let averageScore = existing.average_score;
+-      let overallGrade = existing.overall_grade;
+-      if (subjects) {
+-        totalScore = subjects.reduce((sum, s) => sum + (Number(s.score) || 0), 0);
+-        averageScore = subjects.length ? (totalScore / subjects.length).toFixed(2) : "0.00";
+-        overallGrade = calculateGrade(Number(averageScore)).grade;
+-      }
+       const updated = await overflow.results.update(req.params.id, {
+-        subjects: subjects || existing.subjects,
++        student_name: cleanText.studentName ?? existing.student_name,
++        admission_number: cleanText.admissionNumber ?? existing.admission_number,
++        class: next.class,
++        term: next.term,
++        session: next.session,
++        result_type: next.result_type,
++        subjects: subjects !== undefined ? subjects : existing.subjects,
+         total_score: totalScore,
+         average_score: averageScore,
+         overall_grade: overallGrade,
+@@ -261,53 +368,65 @@ router.patch(
+         house: house !== undefined ? house : existing.house,
+         club: club !== undefined ? club : existing.club,
+         age: age !== undefined ? age : existing.age,
++        extra_data: hasExtras ? { ...(existing.extra_data || {}), ...extras } : existing.extra_data,
+       });
+       return res.json(updated);
+     }
+ 
+-    let totalScore = existing.total_score;
+-    let averageScore = existing.average_score;
+-    let overallGrade = existing.overall_grade;
+-
+-    if (subjects) {
+-      totalScore = subjects.reduce((sum, s) => sum + (Number(s.score) || 0), 0);
+-      averageScore = subjects.length ? totalScore / subjects.length : 0;
+-      overallGrade = calculateGrade(averageScore).grade;
+-      averageScore = averageScore.toFixed(2);
+-    }
+-
++    // ── Postgres row ────────────────────────────────────────────────────────
+     const { rows } = await query(
+       `UPDATE results SET
+-         subjects = COALESCE($1, subjects),
+-         total_score = $2,
+-         average_score = $3,
+-         overall_grade = $4,
+-         teacher_comment = COALESCE($5, teacher_comment),
+-         principal_comment = COALESCE($6, principal_comment),
+-         published = COALESCE($7, published),
+-         attendance = COALESCE($8, attendance),
+-         affective_domain = COALESCE($9, affective_domain),
+-         psychomotor_skills = COALESCE($10, psychomotor_skills),
+-         house = COALESCE($11, house),
+-         club = COALESCE($12, club),
+-         age = COALESCE($13, age)
+-       WHERE id = $14 RETURNING *`,
++         student_name = COALESCE($1, student_name),
++         admission_number = COALESCE($2, admission_number),
++         class = COALESCE($3, class),
++         term = COALESCE($4::term_type, term),
++         session = COALESCE($5, session),
++         result_type = COALESCE($6::result_type, result_type),
++         subjects = COALESCE($7, subjects),
++         total_score = $8,
++         average_score = $9,
++         overall_grade = $10,
++         teacher_comment = COALESCE($11, teacher_comment),
++         principal_comment = COALESCE($12, principal_comment),
++         published = COALESCE($13, published),
++         attendance = COALESCE($14, attendance),
++         affective_domain = COALESCE($15, affective_domain),
++         psychomotor_skills = COALESCE($16, psychomotor_skills),
++         house = COALESCE($17, house),
++         club = COALESCE($18, club),
++         age = COALESCE($19, age),
++         extra_data = COALESCE(extra_data, '{}'::jsonb) || COALESCE($20::jsonb, '{}'::jsonb)
++       WHERE id = $21 AND school_id = $22
++       RETURNING id`,
+       [
+-        subjects ? JSON.stringify(subjects) : null, totalScore, averageScore, overallGrade,
++        cleanText.studentName ?? null, cleanText.admissionNumber ?? null,
++        cleanText.class ?? null, term ?? null, cleanText.session ?? null, resultType ?? null,
++        subjects !== undefined ? JSON.stringify(subjects) : null,
++        totalScore, averageScore, overallGrade,
+         teacherComment, principalComment, published,
+         attendance ? JSON.stringify(attendance) : null,
+         affectiveDomain ? JSON.stringify(affectiveDomain) : null,
+         psychomotorSkills ? JSON.stringify(psychomotorSkills) : null,
+-        house, club, age, req.params.id,
++        house, club, age,
++        hasExtras ? JSON.stringify(extras) : null,
++        req.params.id, req.user.schoolId,
+       ]
+     );
++    if (!rows[0]) return res.status(404).json({ error: "Result not found" });
+ 
+-    if (subjects) {
+-      await recalcPositions(req.user.schoolId, existing.class, existing.term, existing.session, existing.result_type);
+-      const { rows: refreshed } = await query("SELECT * FROM results WHERE id = $1", [req.params.id]);
+-      return res.json(refreshed[0]);
++    if (subjects !== undefined || groupChanged) {
++      await recalcPositions(req.user.schoolId, next.class, next.term, next.session, next.result_type);
++      // Moving a result out of its old class/term/session/type leaves a gap
++      // in that group's ranking — close it.
++      if (groupChanged) {
++        await recalcPositions(
++          req.user.schoolId, existing.class, existing.term, existing.session, existing.result_type
++        );
++      }
+     }
+-    res.json(rows[0]);
++
++    const { rows: refreshed } = await query("SELECT * FROM results WHERE id = $1", [req.params.id]);
++    res.json(refreshed[0]);
+   })
+ );
+ 
+diff --git a/src/utils/dbOverflow.js b/src/utils/dbOverflow.js
+index 93360a3..bef266d 100644
+--- a/src/utils/dbOverflow.js
++++ b/src/utils/dbOverflow.js
+@@ -95,6 +95,9 @@ const results = resource("results", [
+   "overall_grade", "position", "teacher_comment", "principal_comment",
+   "published", "attendance", "affective_domain", "psychomotor_skills",
+   "house", "club", "age", "created_by", "school_id", "created_at",
++  // Appended last: the overflow sheet reads/writes columns by position, so
++  // existing rows and the existing header row stay valid.
++  "extra_data",
+ ]);
+ 
+ const students = resource("students", [
