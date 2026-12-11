@@ -159,3 +159,24 @@ directly instead of re-parsing it.
   confusing downstream error.
 - Backend now logs Paystack configuration status on boot alongside the Gmail
   status (see above).
+
+
+## Bills (school fees per class)
+Admins create bills for one or more classes; parents and class teachers see them once published.
+
+- **Schema** (`src/db/schema.sql`, applied automatically on boot): `bills` (title, term, session,
+  `items` JSONB `[{name, amount}]`, server-computed `total_amount`, `due_date`, `payment_instructions`,
+  `published`, `published_at`, soft-delete `deleted_at`) and `bill_classes` (bill ↔ class **name**, because
+  `students.class` stores the class name).
+- **Routes** (`src/routes/bills.js`, mounted at `/api/bills`):
+
+| Method | Path | Who | Notes |
+|--------|------|-----|-------|
+| GET    | `/api/bills` | admin, teacher, parent | Admin: all bills incl. drafts (`?published=`, `?class=`). Teacher: **published** bills for classes assigned to them. Parent: **published** bills for their wards' classes, each with a `wards` array. Non-admins only see the classes that concern them. |
+| GET    | `/api/bills/:id` | admin, teacher, parent | Same visibility rules; 404 otherwise. |
+| POST   | `/api/bills` | admin | `{ title, items, classIds[], term?, session?, dueDate?, description?, paymentInstructions?, published? }`. Creates a draft unless `published: true`. |
+| PATCH  | `/api/bills/:id` | admin | Edit any field; send `{ published: true/false }` to publish / unpublish; `classIds` retargets. |
+| DELETE | `/api/bills/:id` | admin | Permanent delete (same as other school-level deletes). |
+
+- Central Admin's school soft-delete / restore now also hides / restores that school's bills.
+- Amounts are Naira (₦), stored as `NUMERIC(12,2)`.

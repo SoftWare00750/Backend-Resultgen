@@ -220,6 +220,7 @@ router.delete(
       query("UPDATE students SET deleted_at = now() WHERE school_id = $1 AND deleted_at IS NULL", [req.params.id]),
       query("UPDATE results SET deleted_at = now() WHERE school_id = $1 AND deleted_at IS NULL", [req.params.id]),
       query("UPDATE classes SET deleted_at = now() WHERE school_id = $1 AND deleted_at IS NULL", [req.params.id]),
+      query("UPDATE bills SET deleted_at = now() WHERE school_id = $1 AND deleted_at IS NULL", [req.params.id]),
     ]);
 
     res.status(204).send();
@@ -241,6 +242,7 @@ router.patch(
       query("UPDATE students SET deleted_at = NULL WHERE school_id = $1", [req.params.id]),
       query("UPDATE results SET deleted_at = NULL WHERE school_id = $1", [req.params.id]),
       query("UPDATE classes SET deleted_at = NULL WHERE school_id = $1", [req.params.id]),
+      query("UPDATE bills SET deleted_at = NULL WHERE school_id = $1", [req.params.id]),
     ]);
     res.json({ restored: true });
   })

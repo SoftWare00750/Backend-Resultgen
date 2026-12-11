@@ -449,3 +449,45 @@ CREATE TABLE IF NOT EXISTS platform_settings (
 -- requirement as the 'central_admin' migration above.
 ALTER TYPE result_type ADD VALUE IF NOT EXISTS 'CAT1';
 ALTER TYPE result_type ADD VALUE IF NOT EXISTS 'CAT2';
+
+-- ============================================================
+-- BILLS
+-- Admin-created school bills (fees), targeted at one or more classes.
+-- A bill is a draft until the admin publishes it. Once published it is
+-- visible to (a) parents who have a ward in any targeted class and
+-- (b) teachers assigned to any targeted class.
+-- Classes are matched by NAME (students.class is the class name, not an id),
+-- so bill_classes stores the class name and survives class edits/deletes.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS bills (
+  id                    UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  school_id             UUID NOT NULL REFERENCES schools(id) ON DELETE CASCADE,
+  title                 VARCHAR(255) NOT NULL,
+  description           TEXT,
+  term                  term_type,
+  session               VARCHAR(20),
+  items                 JSONB NOT NULL DEFAULT '[]',   -- [{ name, amount }]
+  total_amount          NUMERIC(12,2) NOT NULL DEFAULT 0,
+  due_date              DATE,
+  payment_instructions  TEXT,
+  published             BOOLEAN NOT NULL DEFAULT FALSE,
+  published_at          TIMESTAMPTZ,
+  created_by            UUID REFERENCES users(id) ON DELETE SET NULL,
+  created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+  deleted_at            TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_bills_school     ON bills(school_id);
+CREATE INDEX IF NOT EXISTS idx_bills_published  ON bills(school_id, published);
+CREATE INDEX IF NOT EXISTS idx_bills_deleted_at ON bills(deleted_at);
+
+CREATE TABLE IF NOT EXISTS bill_classes (
+  bill_id     UUID NOT NULL REFERENCES bills(id) ON DELETE CASCADE,
+  class_name  VARCHAR(100) NOT NULL,
+  PRIMARY KEY (bill_id, class_name)
+);
+CREATE INDEX IF NOT EXISTS idx_bill_classes_class ON bill_classes(class_name);
+
+DROP TRIGGER IF EXISTS trg_bills_updated_at ON bills;
+CREATE TRIGGER trg_bills_updated_at BEFORE UPDATE ON bills
+  FOR EACH ROW EXECUTE FUNCTION set_updated_at();
