@@ -107,9 +107,11 @@ router.post(
     const {
       studentId, studentName, admissionNumber, class: className,
       term, session, resultType, subjects = [],
-      teacherComment, principalComment, attendance, affectiveDomain,
+      teacherComment, principalComment: principalCommentRaw, attendance, affectiveDomain,
       psychomotorSkills, house, club, age,
     } = req.body;
+    // Only the head teacher / administrator writes the principal's comment.
+    const principalComment = req.user.role === "admin" ? principalCommentRaw : undefined;
 
     if (!studentId || !className || !term || !session || !resultType) {
       return res.status(400).json({ error: "Missing required result fields" });
@@ -235,8 +237,12 @@ router.patch(
     }
     if (!existing) return res.status(404).json({ error: "Result not found" });
 
-    const { subjects, teacherComment, principalComment, published,
+    const { subjects, teacherComment, principalComment: principalCommentRaw, published,
             attendance, affectiveDomain, psychomotorSkills, house, club, age } = req.body;
+    // Only the head teacher / administrator may write the principal's comment.
+    // A teacher editing a result (whose form still carries the old value) must
+    // never overwrite or clear it, so their copy of the field is ignored.
+    const principalComment = req.user.role === "admin" ? principalCommentRaw : undefined;
 
     if (isOverflowRow) {
       let totalScore = existing.total_score;
