@@ -14,6 +14,26 @@ router.get(
   })
 );
 
+// GET /api/school/signatories — names + signature images of this school's admins
+// and teachers. Every role (parents included) needs these to print a result
+// sheet, but GET /api/users is admin-only, so without this endpoint a teacher or
+// parent could never load the principal's/teacher's signature.
+router.get(
+  "/signatories",
+  asyncHandler(async (req, res) => {
+    const { rows } = await query(
+      `SELECT id, name, role, signature_url
+         FROM users
+        WHERE school_id = $1
+          AND role IN ('admin', 'teacher')
+          AND deleted_at IS NULL
+        ORDER BY created_at ASC`,
+      [req.user.schoolId]
+    );
+    res.json(rows);
+  })
+);
+
 // PUT /api/school (admin only) — upsert this school's single info row
 router.put(
   "/",
