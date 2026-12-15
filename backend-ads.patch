@@ -1,0 +1,193 @@
+diff --git a/CHANGES.md b/CHANGES.md
+index 86d76bc..a3855b8 100644
+--- a/CHANGES.md
++++ b/CHANGES.md
+@@ -180,3 +180,9 @@ Admins create bills for one or more classes; parents and class teachers see them
+ 
+ - Central Admin's school soft-delete / restore now also hides / restores that school's bills.
+ - Amounts are Naira (₦), stored as `NUMERIC(12,2)`.
++
++## Mobile ads (AdMob) support
++- `GET /api/app-config` — public remote config for the mobile app (ad unit IDs, on/off switch).
++- `middleware/mobileVersionGate.js` — optional gate (`ENFORCE_MOBILE_UPDATE=true`) that returns HTTP 426 with an
++  "update the app" message to mobile builds older than `MIN_MOBILE_VERSION`, including legacy builds that send no
++  version header. Web (has `Origin`) and the Paystack webhook are exempt. Off by default.
+diff --git a/env.example b/env.example
+index 00d1c96..1dab5ba 100644
+--- a/env.example
++++ b/env.example
+@@ -95,6 +95,26 @@ GOOGLE_SHEETS_OAUTH_REFRESH_TOKEN=
+ # need to force a fresh spreadsheet (e.g. after manually archiving the old one).
+ GOOGLE_SHEETS_SPREADSHEET_TITLE=RGS Overflow Storage
+ 
++# ─────────────────────────────────────────────────────────────────────────
++# Mobile ads (Google AdMob — AdSense itself does not serve inside native apps)
++# Create the app + banner ad units at https://admob.google.com and paste the
++# ad UNIT ids (ca-app-pub-XXXX/YYYY) here. Ads stay off until ADS_ENABLED=true.
++ADS_ENABLED=false
++ADMOB_BANNER_ANDROID=
++ADMOB_BANNER_IOS=
++
++# Force app versions that predate the ads release to update.
++# Builds installed before the ads update cannot show ads themselves, so this is
++# the only way to bring them onto the ads build. Leave false until the new build
++# is downloadable, then set true. MIN_MOBILE_VERSION also blocks new-style
++# builds older than this version.
++ENFORCE_MOBILE_UPDATE=false
++MIN_MOBILE_VERSION=1.1.0
++MOBILE_UPDATE_URL_ANDROID=
++MOBILE_UPDATE_URL_IOS=
++# Optional custom text shown to blocked users
++MOBILE_UPDATE_MESSAGE=
++
+ # ─────────────────────────────────────────────────────────────────────────
+ # IMPORTANT: Do NOT set NODE_EXTRA_CA_CERTS or NODE_TLS_REJECT_UNAUTHORIZED.
+ # This backend always serves plain HTTP (see src/server.js) and never makes
+diff --git a/src/middleware/mobileVersionGate.js b/src/middleware/mobileVersionGate.js
+new file mode 100644
+index 0000000..07ca30a
+--- /dev/null
++++ b/src/middleware/mobileVersionGate.js
+@@ -0,0 +1,56 @@
++/**
++ * Mobile version gate.
++ *
++ * Why this exists: ads (AdMob) need native code, so app versions installed
++ * BEFORE the ads release can never show ads themselves — no server change can
++ * add that. The only lever that reaches them is the API they already talk to.
++ * Old builds surface `message` from any failed response (see mobile
++ * src/lib/api.ts), so when enforcement is switched on they show an
++ * "update required" message instead of working until the user installs the
++ * ads build.
++ *
++ * Off by default. Turn on with ENFORCE_MOBILE_UPDATE=true once the new build
++ * is live in the stores / distributed (otherwise you lock everyone out).
++ *
++ * Who counts as "mobile":
++ *  - NEW builds send `X-App-Version` + `X-App-Platform` headers.
++ *  - LEGACY builds send neither, have no browser `Origin` header, and use the
++ *    stock React Native user-agent (okhttp on Android, CFNetwork/Darwin on iOS).
++ * Browsers (web app) always send Origin, and Paystack's webhook has its own
++ * user-agent, so neither is affected.
++ */
++const { compareVersions } = require("../utils/appVersion");
++
++const EXEMPT = [/^\/app-config/, /^\/payments\/webhook/];
++const LEGACY_UA = /okhttp|cfnetwork|darwin|expo/i;
++
++module.exports = function mobileVersionGate(req, res, next) {
++  if (process.env.ENFORCE_MOBILE_UPDATE !== "true") return next();
++  if (req.method === "OPTIONS") return next();
++  if (EXEMPT.some((re) => re.test(req.path))) return next();
++
++  const minVersion = process.env.MIN_MOBILE_VERSION || "";
++  const version = req.get("x-app-version");
++
++  let blocked = false;
++  if (version) {
++    blocked = !!minVersion && compareVersions(version, minVersion) < 0;
++  } else if (!req.get("origin") && LEGACY_UA.test(req.get("user-agent") || "")) {
++    blocked = true; // legacy build: predates version headers
++  }
++  if (!blocked) return next();
++
++  const updateUrl =
++    (req.get("x-app-platform") === "ios" ? process.env.MOBILE_UPDATE_URL_IOS : process.env.MOBILE_UPDATE_URL_ANDROID) ||
++    process.env.MOBILE_UPDATE_URL_ANDROID ||
++    process.env.MOBILE_UPDATE_URL_IOS ||
++    "";
++  return res.status(426).json({
++    error: "Update required",
++    message:
++      process.env.MOBILE_UPDATE_MESSAGE ||
++      `A new version of RGS is available and this version is no longer supported. Please update the app${updateUrl ? ` here: ${updateUrl}` : " from the store"} to continue.`,
++    updateUrl,
++    minVersion,
++  });
++};
+diff --git a/src/routes/appConfig.js b/src/routes/appConfig.js
+new file mode 100644
+index 0000000..6974e2d
+--- /dev/null
++++ b/src/routes/appConfig.js
+@@ -0,0 +1,30 @@
++const express = require("express");
++const router = express.Router();
++
++/**
++ * GET /api/app-config  (public, no auth)
++ *
++ * Remote config for the mobile app. Ad unit IDs and the on/off switch live
++ * here, so ads can be paused or re-pointed without shipping a new build.
++ * Ads stay disabled until ADS_ENABLED=true AND the AdMob IDs are set.
++ */
++router.get("/", (req, res) => {
++  const banner = {
++    android: process.env.ADMOB_BANNER_ANDROID || "",
++    ios: process.env.ADMOB_BANNER_IOS || "",
++  };
++  const platform = req.get("x-app-platform") === "ios" ? "ios" : "android";
++  const enabled = process.env.ADS_ENABLED === "true" && !!banner[platform];
++
++  res.set("Cache-Control", "public, max-age=300");
++  res.json({
++    ads: { enabled, banner },
++    minVersion: process.env.MIN_MOBILE_VERSION || null,
++    updateUrl: {
++      android: process.env.MOBILE_UPDATE_URL_ANDROID || "",
++      ios: process.env.MOBILE_UPDATE_URL_IOS || "",
++    },
++  });
++});
++
++module.exports = router;
+diff --git a/src/server.js b/src/server.js
+index 4dd419e..da16c1a 100644
+--- a/src/server.js
++++ b/src/server.js
+@@ -17,6 +17,8 @@ const passwordResetRoutes = require("./routes/passwordReset");
+ const paymentRoutes = require("./routes/payments");
+ const centralAdminRoutes = require("./routes/centralAdmin");
+ const billRoutes = require("./routes/bills");
++const appConfigRoutes = require("./routes/appConfig");
++const mobileVersionGate = require("./middleware/mobileVersionGate");
+ 
+ const app = express();
+ 
+@@ -67,7 +69,7 @@ app.get("/", (req, res) => {
+     message: "RGS API is running",
+     version: "1.0.0",
+     endpoints:
+-      "/health, /api/auth, /api/users, /api/classes, /api/students, /api/results, /api/sessions, /api/school, /api/admin-signup, /api/password-reset, /api/payments, /api/central, /api/bills",
++      "/health, /api/auth, /api/users, /api/classes, /api/students, /api/results, /api/sessions, /api/school, /api/admin-signup, /api/password-reset, /api/payments, /api/central, /api/bills, /api/app-config",
+   });
+ });
+ 
+@@ -75,6 +77,10 @@ app.get("/health", (req, res) =>
+   res.json({ status: "ok", time: new Date().toISOString() })
+ );
+ 
++// Mobile ads/update gate + remote config (see middleware/mobileVersionGate.js)
++app.use("/api", mobileVersionGate);
++app.use("/api/app-config", appConfigRoutes);
++
+ app.use("/api/auth", authRoutes);
+ app.use("/api/users", userRoutes);
+ app.use("/api/auth-codes", authCodeRoutes);
+diff --git a/src/utils/appVersion.js b/src/utils/appVersion.js
+new file mode 100644
+index 0000000..79edc8d
+--- /dev/null
++++ b/src/utils/appVersion.js
+@@ -0,0 +1,11 @@
++/** Compare dotted versions ("1.2.10" vs "1.3"). Returns -1, 0 or 1. Non-numeric parts count as 0. */
++function compareVersions(a, b) {
++  const pa = String(a || "0").split(".").map((n) => parseInt(n, 10) || 0);
++  const pb = String(b || "0").split(".").map((n) => parseInt(n, 10) || 0);
++  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
++    const d = (pa[i] || 0) - (pb[i] || 0);
++    if (d !== 0) return d < 0 ? -1 : 1;
++  }
++  return 0;
++}
++module.exports = { compareVersions };

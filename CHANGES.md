@@ -180,3 +180,9 @@ Admins create bills for one or more classes; parents and class teachers see them
 
 - Central Admin's school soft-delete / restore now also hides / restores that school's bills.
 - Amounts are Naira (₦), stored as `NUMERIC(12,2)`.
+
+## Mobile ads (AdMob) support
+- `GET /api/app-config` — public remote config for the mobile app (ad unit IDs, on/off switch).
+- `middleware/mobileVersionGate.js` — optional gate (`ENFORCE_MOBILE_UPDATE=true`) that returns HTTP 426 with an
+  "update the app" message to mobile builds older than `MIN_MOBILE_VERSION`, including legacy builds that send no
+  version header. Web (has `Origin`) and the Paystack webhook are exempt. Off by default.

@@ -17,6 +17,8 @@ const passwordResetRoutes = require("./routes/passwordReset");
 const paymentRoutes = require("./routes/payments");
 const centralAdminRoutes = require("./routes/centralAdmin");
 const billRoutes = require("./routes/bills");
+const appConfigRoutes = require("./routes/appConfig");
+const mobileVersionGate = require("./middleware/mobileVersionGate");
 
 const app = express();
 
@@ -67,13 +69,17 @@ app.get("/", (req, res) => {
     message: "RGS API is running",
     version: "1.0.0",
     endpoints:
-      "/health, /api/auth, /api/users, /api/classes, /api/students, /api/results, /api/sessions, /api/school, /api/admin-signup, /api/password-reset, /api/payments, /api/central, /api/bills",
+      "/health, /api/auth, /api/users, /api/classes, /api/students, /api/results, /api/sessions, /api/school, /api/admin-signup, /api/password-reset, /api/payments, /api/central, /api/bills, /api/app-config",
   });
 });
 
 app.get("/health", (req, res) =>
   res.json({ status: "ok", time: new Date().toISOString() })
 );
+
+// Mobile ads/update gate + remote config (see middleware/mobileVersionGate.js)
+app.use("/api", mobileVersionGate);
+app.use("/api/app-config", appConfigRoutes);
 
 app.use("/api/auth", authRoutes);
 app.use("/api/users", userRoutes);
