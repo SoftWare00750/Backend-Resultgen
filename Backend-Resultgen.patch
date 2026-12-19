@@ -1,0 +1,624 @@
+diff --git a/README.md b/README.md
+index a0b7e52..3c61e85 100644
+--- a/README.md
++++ b/README.md
+@@ -116,3 +116,26 @@ requires `Authorization: Bearer <token>` (JWT issued at login/register).
+ Replace the calls in `src/lib/services/*.ts` (which currently read/write `localStorage`)
+ with `fetch` calls to this API, attaching the JWT from login in an `Authorization` header.
+ Set `NEXT_PUBLIC_API_URL=http://localhost:4000/api` in the frontend's `.env.local`.
++
++## Reliability notes (keeping the API responsive on Render)
++
++The API used to "stop responding a while after running". The usual causes were
++idle Postgres connections being dropped silently (so queries hung forever),
++a tiny connection pool, and Render's free tier spinning the service down
++after ~15 minutes without traffic. What now protects against that:
++
++- `src/db/pool.js` — TCP keep-alive, idle connections recycled after 10 s,
++  statement/query timeouts, a pool of 10, one automatic retry for reads that
++  hit a dead connection. Tunable with `PG_POOL_MAX`, `PG_QUERY_TIMEOUT_MS`,
++  `PG_IDLE_TIMEOUT_MS`.
++- `src/server.js` — per-request deadline (`REQUEST_TIMEOUT_MS`, default 25 s →
++  503 instead of hanging), keep-alive timeouts longer than Render's proxy,
++  process-level error handlers, graceful shutdown, migration retries at boot.
++- Keep-warm — the server pings its own public URL every 10 minutes
++  (`RENDER_EXTERNAL_URL`, or `SELF_PING_URL` elsewhere; `KEEP_ALIVE=false`
++  disables it) and runs `SELECT 1` every 4 minutes.
++- `GET /health/db` proves the database connection is alive — point Render's
++  health check (and any uptime monitor, e.g. UptimeRobot every 5 min) at it.
++- Slow third-party calls (Paystack, Google APIs) have hard timeouts.
++- Saving a result re-ranks the class with a single SQL statement instead of
++  one UPDATE per student.
+diff --git a/src/db/migrate.js b/src/db/migrate.js
+index 5e5065b..dae13d0 100644
+--- a/src/db/migrate.js
++++ b/src/db/migrate.js
+@@ -118,8 +118,19 @@ function splitSqlStatements(sql) {
+ async function runMigrations() {
+   const sql = fs.readFileSync(path.join(__dirname, "schema.sql"), "utf8");
+   const statements = splitSqlStatements(sql);
+-  for (const statement of statements) {
+-    await pool.query(statement);
++  // The shared pool enforces a statement/query timeout so request handlers can
++  // never hang (see pool.js). A schema change on a large table (index build,
++  // backfill) can legitimately take longer, so migrations run on one dedicated
++  // connection with those limits switched off.
++  const client = await pool.connect();
++  try {
++    await client.query("SET statement_timeout = 0");
++    if (client.connectionParameters) client.connectionParameters.query_timeout = 0;
++    for (const statement of statements) {
++      await client.query(statement);
++    }
++  } finally {
++    client.release();
+   }
+ }
+ 
+diff --git a/src/db/pool.js b/src/db/pool.js
+index 8b43c5c..8cdb69b 100644
+--- a/src/db/pool.js
++++ b/src/db/pool.js
+@@ -40,6 +40,37 @@ function stripSslParams(raw) {
+   return kept.length ? `${base}?${kept.join("&")}` : base;
+ }
+ 
++/**
++ * Why the API "stops responding a while after running":
++ *
++ * Managed Postgres (Render, Neon, Supabase...) and the network in front of it
++ * silently drop idle TCP connections. node-postgres keeps those dead sockets in
++ * the pool, hands one to the next request, and — because no query timeout was
++ * set — that query waits forever. With a pool of only 5, five such requests
++ * exhaust the pool and EVERY later request hangs behind them, which looks
++ * exactly like the server having died.
++ *
++ * The settings below prevent that:
++ *  - keepAlive            : TCP keep-alive probes detect/avoid dead sockets
++ *  - idleTimeoutMillis    : recycle idle connections before the server/proxy kills them
++ *  - query_timeout / statement_timeout : a stuck query fails fast instead of holding a slot forever
++ *  - idle_in_transaction_session_timeout : a leaked transaction can't pin a connection
++ *  - larger pool          : one slow request can't starve the rest
++ */
++const POOL_TUNING = {
++  max: parseInt(process.env.PG_POOL_MAX || "10", 10),
++  min: 0,
++  idleTimeoutMillis: parseInt(process.env.PG_IDLE_TIMEOUT_MS || "10000", 10),
++  connectionTimeoutMillis: 10000,
++  keepAlive: true,
++  keepAliveInitialDelayMillis: 10000,
++  maxUses: 5000, // recycle connections periodically so none lives forever
++  query_timeout: parseInt(process.env.PG_QUERY_TIMEOUT_MS || "20000", 10),
++  statement_timeout: parseInt(process.env.PG_QUERY_TIMEOUT_MS || "20000", 10),
++  idle_in_transaction_session_timeout: 30000,
++  allowExitOnIdle: false,
++};
++
+ function createPool() {
+   if (process.env.DATABASE_URL) {
+     const fixed = stripSslParams(sanitizeDatabaseUrl(process.env.DATABASE_URL.trim()));
+@@ -49,9 +80,7 @@ function createPool() {
+       ssl: {
+         rejectUnauthorized: false,
+       },
+-      max: 5,
+-      idleTimeoutMillis: 30000,
+-      connectionTimeoutMillis: 10000,
++      ...POOL_TUNING,
+     });
+   }
+ 
+@@ -62,6 +91,7 @@ function createPool() {
+     database: process.env.PGDATABASE || "rgs_db",
+     user: process.env.PGUSER,
+     password: process.env.PGPASSWORD,
++    ...POOL_TUNING,
+   };
+ 
+   // Only add SSL locally if explicitly requested
+@@ -74,10 +104,51 @@ function createPool() {
+ const pool = createPool();
+ 
+ pool.on("error", (err) => {
++  // Fired when an *idle* client errors (e.g. the provider closed the socket).
++  // pg removes that client from the pool; we just must not crash on it.
+   console.error("Unexpected Postgres pool error:", err.message);
+ });
+ 
+-module.exports = {
+-  pool,
+-  query: (text, params) => pool.query(text, params),
+-};
+\ No newline at end of file
++// Errors that mean "that connection was dead", not "your SQL is wrong".
++const TRANSIENT_CODES = new Set([
++  "ECONNRESET", "ETIMEDOUT", "EPIPE", "ECONNREFUSED",
++  "57P01", // admin_shutdown
++  "57P02", // crash_shutdown
++  "57P03", // cannot_connect_now (DB waking up)
++  "08000", "08003", "08006", // connection_exception / does_not_exist / failure
++]);
++function isTransient(err) {
++  if (!err) return false;
++  if (err.code && TRANSIENT_CODES.has(err.code)) return true;
++  return /connection terminated|connection timeout|timeout exceeded when trying to connect|server closed the connection/i.test(
++    err.message || ""
++  );
++}
++
++/**
++ * pool.query with one automatic retry for read-only statements when the
++ * failure was a dead connection. Writes are never retried (they might have
++ * been applied before the socket died).
++ */
++async function query(text, params) {
++  try {
++    return await pool.query(text, params);
++  } catch (err) {
++    const isRead = typeof text === "string" && /^\s*(select|with\s)/i.test(text);
++    if (isRead && isTransient(err)) {
++      console.warn("Postgres read failed on a dead connection, retrying once:", err.message);
++      return pool.query(text, params);
++    }
++    throw err;
++  }
++}
++
++/** Cheap liveness probe used by /health?deep=1 and the keep-warm ping. */
++async function ping(timeoutMs = 5000) {
++  const timer = new Promise((_, rej) =>
++    setTimeout(() => rej(new Error("DB ping timed out")), timeoutMs)
++  );
++  await Promise.race([pool.query("SELECT 1"), timer]);
++}
++
++module.exports = { pool, query, ping, isTransient };
+diff --git a/src/db/schema.sql b/src/db/schema.sql
+index 8e2832a..5dfecc2 100644
+--- a/src/db/schema.sql
++++ b/src/db/schema.sql
+@@ -491,3 +491,15 @@ CREATE INDEX IF NOT EXISTS idx_bill_classes_class ON bill_classes(class_name);
+ DROP TRIGGER IF EXISTS trg_bills_updated_at ON bills;
+ CREATE TRIGGER trg_bills_updated_at BEFORE UPDATE ON bills
+   FOR EACH ROW EXECUTE FUNCTION set_updated_at();
++
++-- ---------------------------------------------------------------------------
++-- MIGRATION: results.extra_data
++-- Report-sheet extras that are not first-class columns: gender, dob, height,
++-- weight, favColor, classSize, sessionAverage, gradingScaleVariant and — most
++-- importantly for Nursery / Pre-School sheets — ratedDomains (Nursery 4-3-2-1
++-- ratings) and checklistDomains (Pre-School E/S/N checklist). Both the web and
++-- mobile apps send these, but the API previously dropped them, so every sheet
++-- rendered the generic defaults instead of what the teacher entered.
++-- ---------------------------------------------------------------------------
++ALTER TABLE results ADD COLUMN IF NOT EXISTS extra_data JSONB NOT NULL DEFAULT '{}';
++CREATE INDEX IF NOT EXISTS idx_results_school_class ON results(school_id, class, term, session, result_type);
+diff --git a/src/routes/results.js b/src/routes/results.js
+index 04bc8ac..1d7a8f0 100644
+--- a/src/routes/results.js
++++ b/src/routes/results.js
+@@ -2,23 +2,47 @@ const router = require("express").Router();
+ const { query } = require("../db/pool");
+ const asyncHandler = require("../utils/asyncHandler");
+ const { authenticate, requireRole } = require("../middleware/auth");
+-const { calculateGrade } = require("../utils/grading");
++const { calculateGrade, computeAverage } = require("../utils/grading");
+ const overflow = require("../utils/dbOverflow");
+ const { isUuid } = require("../utils/isUuid");
+ 
+ router.use(authenticate);
+ 
++/**
++ * Re-ranks a class/term/session/type in ONE statement. The previous version
++ * issued one UPDATE per student sequentially, so saving a result in a class of
++ * 40 meant 40+ round-trips to a remote database — slow enough to pile requests
++ * up and exhaust the connection pool.
++ */
+ async function recalcPositions(schoolId, className, term, session, resultType) {
+-  const { rows } = await query(
+-    `SELECT id, average_score FROM results
+-     WHERE school_id = $1 AND class = $2 AND term = $3 AND session = $4 AND result_type = $5
+-       AND deleted_at IS NULL
+-     ORDER BY average_score DESC NULLS LAST`,
++  await query(
++    `UPDATE results r SET position = ranked.pos
++       FROM (
++         SELECT id, ROW_NUMBER() OVER (ORDER BY average_score DESC NULLS LAST, created_at ASC) AS pos
++           FROM results
++          WHERE school_id = $1 AND class = $2 AND term = $3 AND session = $4 AND result_type = $5
++            AND deleted_at IS NULL
++       ) ranked
++      WHERE r.id = ranked.id AND r.position IS DISTINCT FROM ranked.pos`,
+     [schoolId, className, term, session, resultType]
+   );
+-  for (let i = 0; i < rows.length; i++) {
+-    await query("UPDATE results SET position = $1 WHERE id = $2", [i + 1, rows[i].id]);
++}
++
++// Report-sheet extras that live in results.extra_data (see schema.sql).
++const EXTRA_KEYS = [
++  "gender", "dob", "height", "weight", "favColor", "classSize", "sessionAverage",
++  "gradingScaleVariant", "checklistDomains", "ratedDomains",
++];
++
++/** Picks the whitelisted extras from `extraData` and/or top-level body keys. */
++function pickExtras(body) {
++  const out = {};
++  const src = body && typeof body.extraData === "object" && body.extraData ? body.extraData : {};
++  for (const k of EXTRA_KEYS) {
++    const v = body[k] !== undefined ? body[k] : src[k];
++    if (v !== undefined) out[k] = v;
+   }
++  return out;
+ }
+ 
+ // GET /api/results (?studentId=, ?class=, ?term=, ?session=, ?publishedOnly=true) — scoped by role + school
+@@ -143,8 +167,9 @@ router.post(
+     }
+ 
+     const totalScore = subjects.reduce((sum, s) => sum + (Number(s.score) || 0), 0);
+-    const averageScore = subjects.length ? totalScore / subjects.length : 0;
++    const averageScore = computeAverage(subjects);
+     const { grade } = calculateGrade(averageScore);
++    const extras = pickExtras(req.body);
+     const attendanceData = attendance || { opened: 0, present: 0, absent: 0 };
+ 
+     let insertedId;
+@@ -153,8 +178,8 @@ router.post(
+         `INSERT INTO results
+           (student_id, student_name, admission_number, class, term, session, result_type,
+            subjects, total_score, average_score, overall_grade, teacher_comment, principal_comment,
+-           published, attendance, affective_domain, psychomotor_skills, house, club, age, created_by, school_id)
+-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,FALSE,$14,$15,$16,$17,$18,$19,$20,$21)
++           published, attendance, affective_domain, psychomotor_skills, house, club, age, created_by, school_id, extra_data)
++         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,FALSE,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+          RETURNING *`,
+         [
+           studentId, studentName, admissionNumber, className, term, session, resultType,
+@@ -163,6 +188,7 @@ router.post(
+           JSON.stringify(attendanceData),
+           JSON.stringify(affectiveDomain || {}), JSON.stringify(psychomotorSkills || {}),
+           house || null, club || null, age || null, req.user.id, req.user.schoolId,
++          JSON.stringify(extras),
+         ]
+       );
+       insertedId = rows[0].id;
+@@ -201,6 +227,7 @@ router.post(
+         age: age || null,
+         created_by: req.user.id,
+         school_id: req.user.schoolId,
++        extra_data: extras,
+       });
+       return res.status(201).json(fallbackRow);
+     }
+@@ -238,11 +265,21 @@ router.patch(
+     if (!existing) return res.status(404).json({ error: "Result not found" });
+ 
+     const { subjects, teacherComment, principalComment: principalCommentRaw, published,
+-            attendance, affectiveDomain, psychomotorSkills, house, club, age } = req.body;
++            attendance, affectiveDomain, psychomotorSkills, house, club, age,
++            studentName, admissionNumber, class: newClass, term, session, resultType } = req.body;
+     // Only the head teacher / administrator may write the principal's comment.
+     // A teacher editing a result (whose form still carries the old value) must
+     // never overwrite or clear it, so their copy of the field is ignored.
+     const principalComment = req.user.role === "admin" ? principalCommentRaw : undefined;
++    const extras = pickExtras(req.body);
++
++    // Header corrections (the apps' "Edit result" screen sends these).
++    if (term !== undefined && !["First", "Second", "Third"].includes(term)) {
++      return res.status(400).json({ error: "Invalid term" });
++    }
++    if (resultType !== undefined && !["CAT1", "CAT2", "Examination", "Midterm"].includes(resultType)) {
++      return res.status(400).json({ error: "Invalid result type" });
++    }
+ 
+     if (isOverflowRow) {
+       let totalScore = existing.total_score;
+@@ -250,7 +287,7 @@ router.patch(
+       let overallGrade = existing.overall_grade;
+       if (subjects) {
+         totalScore = subjects.reduce((sum, s) => sum + (Number(s.score) || 0), 0);
+-        averageScore = subjects.length ? (totalScore / subjects.length).toFixed(2) : "0.00";
++        averageScore = computeAverage(subjects).toFixed(2);
+         overallGrade = calculateGrade(Number(averageScore)).grade;
+       }
+       const updated = await overflow.results.update(req.params.id, {
+@@ -267,6 +304,13 @@ router.patch(
+         house: house !== undefined ? house : existing.house,
+         club: club !== undefined ? club : existing.club,
+         age: age !== undefined ? age : existing.age,
++        student_name: studentName !== undefined ? studentName : existing.student_name,
++        admission_number: admissionNumber !== undefined ? admissionNumber : existing.admission_number,
++        class: newClass !== undefined ? newClass : existing.class,
++        term: term !== undefined ? term : existing.term,
++        session: session !== undefined ? session : existing.session,
++        result_type: resultType !== undefined ? resultType : existing.result_type,
++        extra_data: { ...(typeof existing.extra_data === "object" && existing.extra_data ? existing.extra_data : {}), ...extras },
+       });
+       return res.json(updated);
+     }
+@@ -277,9 +321,9 @@ router.patch(
+ 
+     if (subjects) {
+       totalScore = subjects.reduce((sum, s) => sum + (Number(s.score) || 0), 0);
+-      averageScore = subjects.length ? totalScore / subjects.length : 0;
+-      overallGrade = calculateGrade(averageScore).grade;
+-      averageScore = averageScore.toFixed(2);
++      const avg = computeAverage(subjects);
++      overallGrade = calculateGrade(avg).grade;
++      averageScore = avg.toFixed(2);
+     }
+ 
+     const { rows } = await query(
+@@ -296,7 +340,14 @@ router.patch(
+          psychomotor_skills = COALESCE($10, psychomotor_skills),
+          house = COALESCE($11, house),
+          club = COALESCE($12, club),
+-         age = COALESCE($13, age)
++         age = COALESCE($13, age),
++         student_name = COALESCE($15, student_name),
++         admission_number = COALESCE($16, admission_number),
++         class = COALESCE($17, class),
++         term = COALESCE($18::term_type, term),
++         session = COALESCE($19, session),
++         result_type = COALESCE($20::result_type, result_type),
++         extra_data = COALESCE(extra_data, '{}'::jsonb) || $21::jsonb
+        WHERE id = $14 RETURNING *`,
+       [
+         subjects ? JSON.stringify(subjects) : null, totalScore, averageScore, overallGrade,
+@@ -305,11 +356,20 @@ router.patch(
+         affectiveDomain ? JSON.stringify(affectiveDomain) : null,
+         psychomotorSkills ? JSON.stringify(psychomotorSkills) : null,
+         house, club, age, req.params.id,
++        studentName, admissionNumber, newClass, term, session, resultType,
++        JSON.stringify(extras),
+       ]
+     );
+ 
+-    if (subjects) {
++    // Re-rank whenever anything that affects ranking changed — scores, or the
++    // class/term/session/type the result belongs to (both old and new groups).
++    const moved = newClass !== undefined || term !== undefined || session !== undefined || resultType !== undefined;
++    if (subjects || moved) {
+       await recalcPositions(req.user.schoolId, existing.class, existing.term, existing.session, existing.result_type);
++      if (moved) {
++        const r = rows[0];
++        await recalcPositions(req.user.schoolId, r.class, r.term, r.session, r.result_type);
++      }
+       const { rows: refreshed } = await query("SELECT * FROM results WHERE id = $1", [req.params.id]);
+       return res.json(refreshed[0]);
+     }
+diff --git a/src/server.js b/src/server.js
+index da16c1a..5a26b34 100644
+--- a/src/server.js
++++ b/src/server.js
+@@ -20,7 +20,23 @@ const billRoutes = require("./routes/bills");
+ const appConfigRoutes = require("./routes/appConfig");
+ const mobileVersionGate = require("./middleware/mobileVersionGate");
+ 
++const { pool, query } = require("./db/pool");
++
++// ── Process-level safety nets ───────────────────────────────────────────────
++// A single stray rejected promise (e.g. a failed fire-and-forget email or
++// Sheets call) must never take the API down or leave it in a half-dead state.
++process.on("unhandledRejection", (reason) => {
++  console.error("[process] Unhandled promise rejection:", reason);
++});
++process.on("uncaughtException", (err) => {
++  console.error("[process] Uncaught exception — exiting so the host restarts a clean process:", err);
++  // Give logs a moment to flush, then let Render/PM2/Docker restart us.
++  setTimeout(() => process.exit(1), 500).unref();
++});
++
+ const app = express();
++// Render (and most PaaS) sit behind a proxy.
++app.set("trust proxy", 1);
+ 
+ // Allow multiple origins: the env var + common Vercel preview patterns
+ const allowedOrigins = new Set(
+@@ -62,6 +78,23 @@ app.use(
+   })
+ );
+ 
++// Hard per-request deadline. If anything downstream stalls (DB, Sheets, SMTP,
++// Paystack) the client gets a clear 503 instead of a connection that hangs
++// until the mobile app's own 30s timeout fires.
++const REQUEST_TIMEOUT_MS = parseInt(process.env.REQUEST_TIMEOUT_MS || "25000", 10);
++app.use((req, res, next) => {
++  const timer = setTimeout(() => {
++    if (!res.headersSent) {
++      console.error(`[timeout] ${req.method} ${req.originalUrl} exceeded ${REQUEST_TIMEOUT_MS}ms`);
++      res.status(503).json({ error: "The server took too long to respond. Please try again." });
++    }
++  }, REQUEST_TIMEOUT_MS);
++  const clear = () => clearTimeout(timer);
++  res.on("finish", clear);
++  res.on("close", clear);
++  next();
++});
++
+ // Root route — confirms the API is live
+ app.get("/", (req, res) => {
+   res.json({
+@@ -77,6 +110,17 @@ app.get("/health", (req, res) =>
+   res.json({ status: "ok", time: new Date().toISOString() })
+ );
+ 
++// Deeper health check that also proves the database connection is alive.
++// Point an uptime monitor / Render's health check at this one.
++app.get("/health/db", async (req, res) => {
++  try {
++    await query("SELECT 1");
++    res.json({ status: "ok", db: "up", time: new Date().toISOString(), pool: { total: pool.totalCount, idle: pool.idleCount, waiting: pool.waitingCount } });
++  } catch (err) {
++    res.status(503).json({ status: "degraded", db: "down", error: err.message });
++  }
++});
++
+ // Mobile ads/update gate + remote config (see middleware/mobileVersionGate.js)
+ app.use("/api", mobileVersionGate);
+ app.use("/api/app-config", appConfigRoutes);
+@@ -141,10 +185,52 @@ function logIntegrationStatus() {
+ // been updated to add multi-tenancy (the `schools` table) but that change
+ // was never applied to the deployed database because `npm run migrate` is a
+ // separate manual step that's easy to forget after a deploy.
++const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
++
++// A transient DB hiccup at boot (Render restarting Postgres, cold network)
++// used to kill the process on the first failure. Retry a few times first.
++async function withRetry(label, fn, attempts = 5) {
++  let lastErr;
++  for (let i = 1; i <= attempts; i++) {
++    try {
++      return await fn();
++    } catch (err) {
++      lastErr = err;
++      console.error(`${label} failed (attempt ${i}/${attempts}): ${err.message}`);
++      if (i < attempts) await sleep(Math.min(2000 * i, 8000));
++    }
++  }
++  throw lastErr;
++}
++
++// Keeps the service and its DB connections warm.
++//  - Render's free tier spins an instance down after ~15 min without inbound
++//    traffic; the next user then waits 30-60s (the app looks "stopped").
++//    Pinging our own PUBLIC url counts as inbound traffic, so it stays up.
++//  - A cheap SELECT 1 every few minutes stops pooled connections going stale.
++// RENDER_EXTERNAL_URL is set automatically by Render; use SELF_PING_URL
++// elsewhere. Set KEEP_ALIVE=false to disable.
++function startKeepAlive() {
++  if (process.env.KEEP_ALIVE === "false") return;
++
++  setInterval(() => {
++    query("SELECT 1").catch((err) => console.warn("[keep-alive] DB ping failed:", err.message));
++  }, 4 * 60 * 1000).unref();
++
++  const base = (process.env.SELF_PING_URL || process.env.RENDER_EXTERNAL_URL || "").replace(/\/$/, "");
++  if (!base) return;
++  setInterval(() => {
++    fetch(`${base}/health`, { signal: AbortSignal.timeout(15000) }).catch((err) =>
++      console.warn("[keep-alive] self ping failed:", err.message)
++    );
++  }, 10 * 60 * 1000).unref();
++  console.log(`♻️  Keep-alive pinging ${base}/health every 10 minutes`);
++}
++
+ async function start() {
+   try {
+     console.log("Running database migrations...");
+-    await runMigrations();
++    await withRetry("Database migration", runMigrations);
+     console.log("✅ Database schema is up to date.");
+   } catch (err) {
+     console.error("❌ Database migration failed on boot:", err.message);
+@@ -165,10 +251,32 @@ async function start() {
+     console.error("⚠️  Central Admin auto-seed failed:", err.message);
+   }
+ 
+-  app.listen(PORT, () => {
++  const server = app.listen(PORT, () => {
+     console.log(`🚀 RGS backend listening on http://localhost:${PORT}`);
+     logIntegrationStatus();
++    startKeepAlive();
+   });
++
++  // Node closes idle keep-alive sockets after 5s by default, but Render's load
++  // balancer reuses them for ~60s -> intermittent 502s / "stuck" requests.
++  // Keep ours open longer than the proxy's (and headersTimeout > keepAlive).
++  server.keepAliveTimeout = 65 * 1000;
++  server.headersTimeout = 66 * 1000;
++  server.requestTimeout = 60 * 1000;
++
++  let shuttingDown = false;
++  const shutdown = (signal) => {
++    if (shuttingDown) return;
++    shuttingDown = true;
++    console.log(`${signal} received — shutting down gracefully...`);
++    server.close(async () => {
++      try { await pool.end(); } catch { /* ignore */ }
++      process.exit(0);
++    });
++    setTimeout(() => process.exit(0), 10000).unref();
++  };
++  process.on("SIGTERM", () => shutdown("SIGTERM"));
++  process.on("SIGINT", () => shutdown("SIGINT"));
+ }
+ 
+-start();
+\ No newline at end of file
++start();
+diff --git a/src/utils/dbOverflow.js b/src/utils/dbOverflow.js
+index 93360a3..137aa2b 100644
+--- a/src/utils/dbOverflow.js
++++ b/src/utils/dbOverflow.js
+@@ -94,7 +94,7 @@ const results = resource("results", [
+   "session", "result_type", "subjects", "total_score", "average_score",
+   "overall_grade", "position", "teacher_comment", "principal_comment",
+   "published", "attendance", "affective_domain", "psychomotor_skills",
+-  "house", "club", "age", "created_by", "school_id", "created_at",
++  "house", "club", "age", "created_by", "school_id", "created_at", "extra_data",
+ ]);
+ 
+ const students = resource("students", [
+diff --git a/src/utils/googleSheets.js b/src/utils/googleSheets.js
+index dcd010a..8c4418d 100644
+--- a/src/utils/googleSheets.js
++++ b/src/utils/googleSheets.js
+@@ -29,6 +29,10 @@
+ 
+ const { google } = require("googleapis");
+ 
++// Every Google API call gets a hard timeout so a stalled Sheets/Drive request
++// can't hang a results request indefinitely.
++google.options({ timeout: 15000 });
++
+ const SPREADSHEET_TITLE =
+   process.env.GOOGLE_SHEETS_SPREADSHEET_TITLE || "RGS Overflow Storage";
+ 
+diff --git a/src/utils/grading.js b/src/utils/grading.js
+index 5a505db..b959ac9 100644
+--- a/src/utils/grading.js
++++ b/src/utils/grading.js
+@@ -12,4 +12,24 @@ function calculateGrade(score) {
+   return g ? { grade: g.grade, remark: g.remark } : { grade: "F", remark: "Fail" };
+ }
+ 
+-module.exports = { GRADING_SCALE, calculateGrade };
++/**
++ * Overall average for a result.
++ *
++ * Normally this is the plain mean of the subject scores (every subject is out
++ * of the same maximum). Nursery sheets can mix bases — a CAT-only entry is out
++ * of 40 while a term entry with an exam is out of 100 — so each subject may
++ * carry an `obtainable` field. When every subject has one, the average is the
++ * mean of each subject's PERCENTAGE, which keeps the overall grade honest.
++ */
++function computeAverage(subjects) {
++  if (!Array.isArray(subjects) || !subjects.length) return 0;
++  const withBase = subjects.every((s) => Number(s && s.obtainable) > 0);
++  if (withBase) {
++    const sum = subjects.reduce((a, s) => a + ((Number(s.score) || 0) / Number(s.obtainable)) * 100, 0);
++    return Math.min(100, sum / subjects.length);
++  }
++  const total = subjects.reduce((a, s) => a + (Number(s && s.score) || 0), 0);
++  return total / subjects.length;
++}
++
++module.exports = { GRADING_SCALE, calculateGrade, computeAverage };
+diff --git a/src/utils/paystack.js b/src/utils/paystack.js
+index eb3732b..3056a6a 100644
+--- a/src/utils/paystack.js
++++ b/src/utils/paystack.js
+@@ -14,8 +14,10 @@ async function paystackFetch(path, { method = "GET", body } = {}) {
+       "Content-Type": "application/json",
+     },
+     body: body ? JSON.stringify(body) : undefined,
++    // Never let a slow Paystack response pin a request (and a DB connection) open.
++    signal: AbortSignal.timeout(15000),
+   });
+-  const data = await res.json();
++  const data = await res.json().catch(() => ({}));
+   if (!res.ok || data.status === false) {
+     const err = new Error(data.message || `Paystack request failed (${res.status})`);
+     err.status = res.status;
