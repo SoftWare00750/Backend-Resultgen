@@ -94,7 +94,7 @@ const results = resource("results", [
   "session", "result_type", "subjects", "total_score", "average_score",
   "overall_grade", "position", "teacher_comment", "principal_comment",
   "published", "attendance", "affective_domain", "psychomotor_skills",
-  "house", "club", "age", "created_by", "school_id", "created_at",
+  "house", "club", "age", "created_by", "school_id", "created_at", "extra_data",
 ]);
 
 const students = resource("students", [

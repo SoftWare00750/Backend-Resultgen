@@ -2,23 +2,47 @@ const router = require("express").Router();
 const { query } = require("../db/pool");
 const asyncHandler = require("../utils/asyncHandler");
 const { authenticate, requireRole } = require("../middleware/auth");
-const { calculateGrade } = require("../utils/grading");
+const { calculateGrade, computeAverage } = require("../utils/grading");
 const overflow = require("../utils/dbOverflow");
 const { isUuid } = require("../utils/isUuid");
 
 router.use(authenticate);
 
+/**
+ * Re-ranks a class/term/session/type in ONE statement. The previous version
+ * issued one UPDATE per student sequentially, so saving a result in a class of
+ * 40 meant 40+ round-trips to a remote database — slow enough to pile requests
+ * up and exhaust the connection pool.
+ */
 async function recalcPositions(schoolId, className, term, session, resultType) {
-  const { rows } = await query(
-    `SELECT id, average_score FROM results
-     WHERE school_id = $1 AND class = $2 AND term = $3 AND session = $4 AND result_type = $5
-       AND deleted_at IS NULL
-     ORDER BY average_score DESC NULLS LAST`,
+  await query(
+    `UPDATE results r SET position = ranked.pos
+       FROM (
+         SELECT id, ROW_NUMBER() OVER (ORDER BY average_score DESC NULLS LAST, created_at ASC) AS pos
+           FROM results
+          WHERE school_id = $1 AND class = $2 AND term = $3 AND session = $4 AND result_type = $5
+            AND deleted_at IS NULL
+       ) ranked
+      WHERE r.id = ranked.id AND r.position IS DISTINCT FROM ranked.pos`,
     [schoolId, className, term, session, resultType]
   );
-  for (let i = 0; i < rows.length; i++) {
-    await query("UPDATE results SET position = $1 WHERE id = $2", [i + 1, rows[i].id]);
+}
+
+// Report-sheet extras that live in results.extra_data (see schema.sql).
+const EXTRA_KEYS = [
+  "gender", "dob", "height", "weight", "favColor", "classSize", "sessionAverage",
+  "gradingScaleVariant", "checklistDomains", "ratedDomains",
+];
+
+/** Picks the whitelisted extras from `extraData` and/or top-level body keys. */
+function pickExtras(body) {
+  const out = {};
+  const src = body && typeof body.extraData === "object" && body.extraData ? body.extraData : {};
+  for (const k of EXTRA_KEYS) {
+    const v = body[k] !== undefined ? body[k] : src[k];
+    if (v !== undefined) out[k] = v;
   }
+  return out;
 }
 
 // GET /api/results (?studentId=, ?class=, ?term=, ?session=, ?publishedOnly=true) — scoped by role + school
@@ -143,8 +167,9 @@ router.post(
     }
 
     const totalScore = subjects.reduce((sum, s) => sum + (Number(s.score) || 0), 0);
-    const averageScore = subjects.length ? totalScore / subjects.length : 0;
+    const averageScore = computeAverage(subjects);
     const { grade } = calculateGrade(averageScore);
+    const extras = pickExtras(req.body);
     const attendanceData = attendance || { opened: 0, present: 0, absent: 0 };
 
     let insertedId;
@@ -153,8 +178,8 @@ router.post(
         `INSERT INTO results
           (student_id, student_name, admission_number, class, term, session, result_type,
            subjects, total_score, average_score, overall_grade, teacher_comment, principal_comment,
-           published, attendance, affective_domain, psychomotor_skills, house, club, age, created_by, school_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,FALSE,$14,$15,$16,$17,$18,$19,$20,$21)
+           published, attendance, affective_domain, psychomotor_skills, house, club, age, created_by, school_id, extra_data)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,FALSE,$14,$15,$16,$17,$18,$19,$20,$21,$22)
          RETURNING *`,
         [
           studentId, studentName, admissionNumber, className, term, session, resultType,
@@ -163,6 +188,7 @@ router.post(
           JSON.stringify(attendanceData),
           JSON.stringify(affectiveDomain || {}), JSON.stringify(psychomotorSkills || {}),
           house || null, club || null, age || null, req.user.id, req.user.schoolId,
+          JSON.stringify(extras),
         ]
       );
       insertedId = rows[0].id;
@@ -201,6 +227,7 @@ router.post(
         age: age || null,
         created_by: req.user.id,
         school_id: req.user.schoolId,
+        extra_data: extras,
       });
       return res.status(201).json(fallbackRow);
     }
@@ -238,11 +265,21 @@ router.patch(
     if (!existing) return res.status(404).json({ error: "Result not found" });
 
     const { subjects, teacherComment, principalComment: principalCommentRaw, published,
-            attendance, affectiveDomain, psychomotorSkills, house, club, age } = req.body;
+            attendance, affectiveDomain, psychomotorSkills, house, club, age,
+            studentName, admissionNumber, class: newClass, term, session, resultType } = req.body;
     // Only the head teacher / administrator may write the principal's comment.
     // A teacher editing a result (whose form still carries the old value) must
     // never overwrite or clear it, so their copy of the field is ignored.
     const principalComment = req.user.role === "admin" ? principalCommentRaw : undefined;
+    const extras = pickExtras(req.body);
+
+    // Header corrections (the apps' "Edit result" screen sends these).
+    if (term !== undefined && !["First", "Second", "Third"].includes(term)) {
+      return res.status(400).json({ error: "Invalid term" });
+    }
+    if (resultType !== undefined && !["CAT1", "CAT2", "Examination", "Midterm"].includes(resultType)) {
+      return res.status(400).json({ error: "Invalid result type" });
+    }
 
     if (isOverflowRow) {
       let totalScore = existing.total_score;
@@ -250,7 +287,7 @@ router.patch(
       let overallGrade = existing.overall_grade;
       if (subjects) {
         totalScore = subjects.reduce((sum, s) => sum + (Number(s.score) || 0), 0);
-        averageScore = subjects.length ? (totalScore / subjects.length).toFixed(2) : "0.00";
+        averageScore = computeAverage(subjects).toFixed(2);
         overallGrade = calculateGrade(Number(averageScore)).grade;
       }
       const updated = await overflow.results.update(req.params.id, {
@@ -267,6 +304,13 @@ router.patch(
         house: house !== undefined ? house : existing.house,
         club: club !== undefined ? club : existing.club,
         age: age !== undefined ? age : existing.age,
+        student_name: studentName !== undefined ? studentName : existing.student_name,
+        admission_number: admissionNumber !== undefined ? admissionNumber : existing.admission_number,
+        class: newClass !== undefined ? newClass : existing.class,
+        term: term !== undefined ? term : existing.term,
+        session: session !== undefined ? session : existing.session,
+        result_type: resultType !== undefined ? resultType : existing.result_type,
+        extra_data: { ...(typeof existing.extra_data === "object" && existing.extra_data ? existing.extra_data : {}), ...extras },
       });
       return res.json(updated);
     }
@@ -277,9 +321,9 @@ router.patch(
 
     if (subjects) {
       totalScore = subjects.reduce((sum, s) => sum + (Number(s.score) || 0), 0);
-      averageScore = subjects.length ? totalScore / subjects.length : 0;
-      overallGrade = calculateGrade(averageScore).grade;
-      averageScore = averageScore.toFixed(2);
+      const avg = computeAverage(subjects);
+      overallGrade = calculateGrade(avg).grade;
+      averageScore = avg.toFixed(2);
     }
 
     const { rows } = await query(
@@ -296,7 +340,14 @@ router.patch(
          psychomotor_skills = COALESCE($10, psychomotor_skills),
          house = COALESCE($11, house),
          club = COALESCE($12, club),
-         age = COALESCE($13, age)
+         age = COALESCE($13, age),
+         student_name = COALESCE($15, student_name),
+         admission_number = COALESCE($16, admission_number),
+         class = COALESCE($17, class),
+         term = COALESCE($18::term_type, term),
+         session = COALESCE($19, session),
+         result_type = COALESCE($20::result_type, result_type),
+         extra_data = COALESCE(extra_data, '{}'::jsonb) || $21::jsonb
        WHERE id = $14 RETURNING *`,
       [
         subjects ? JSON.stringify(subjects) : null, totalScore, averageScore, overallGrade,
@@ -305,11 +356,20 @@ router.patch(
         affectiveDomain ? JSON.stringify(affectiveDomain) : null,
         psychomotorSkills ? JSON.stringify(psychomotorSkills) : null,
         house, club, age, req.params.id,
+        studentName, admissionNumber, newClass, term, session, resultType,
+        JSON.stringify(extras),
       ]
     );
 
-    if (subjects) {
+    // Re-rank whenever anything that affects ranking changed — scores, or the
+    // class/term/session/type the result belongs to (both old and new groups).
+    const moved = newClass !== undefined || term !== undefined || session !== undefined || resultType !== undefined;
+    if (subjects || moved) {
       await recalcPositions(req.user.schoolId, existing.class, existing.term, existing.session, existing.result_type);
+      if (moved) {
+        const r = rows[0];
+        await recalcPositions(req.user.schoolId, r.class, r.term, r.session, r.result_type);
+      }
       const { rows: refreshed } = await query("SELECT * FROM results WHERE id = $1", [req.params.id]);
       return res.json(refreshed[0]);
     }
