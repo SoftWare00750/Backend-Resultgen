@@ -7,8 +7,13 @@ const GRADING_SCALE = [
   { min: 0, max: 39, grade: "F", remark: "Fail" },
 ];
 
+// Bands are matched on `min` only (the scale is ordered high -> low). Matching
+// on min AND max left gaps for fractional scores — e.g. 54.5 sits between D
+// (45-54) and C (55-64) — which fell through to "F".
 function calculateGrade(score) {
-  const g = GRADING_SCALE.find((g) => score >= g.min && score <= g.max);
+  const n = Number(score);
+  if (!Number.isFinite(n)) return { grade: "F", remark: "Fail" };
+  const g = GRADING_SCALE.find((band) => n >= band.min);
   return g ? { grade: g.grade, remark: g.remark } : { grade: "F", remark: "Fail" };
 }
 

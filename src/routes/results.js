@@ -213,7 +213,7 @@ router.post(
         result_type: resultType,
         subjects,
         total_score: totalScore,
-        average_score: averageScore.toFixed(2),
+        average_score: averageScore,
         overall_grade: grade,
         position: null,
         teacher_comment: teacherComment || null,

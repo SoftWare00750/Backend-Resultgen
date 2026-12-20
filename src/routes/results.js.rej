@@ -1,0 +1,137 @@
+diff a/src/routes/results.js b/src/routes/results.js	(rejected hunks)
+@@ -2,7 +2,7 @@ const router = require("express").Router();
+ const { query } = require("../db/pool");
+ const asyncHandler = require("../utils/asyncHandler");
+ const { authenticate, requireRole } = require("../middleware/auth");
+-const { calculateGrade } = require("../utils/grading");
++const { summarizeResult, pickExtras } = require("../utils/resultSummary");
+ const overflow = require("../utils/dbOverflow");
+ const { isUuid } = require("../utils/isUuid");
+ 
+@@ -16,8 +16,11 @@ async function recalcPositions(schoolId, className, term, session, resultType) {
+      ORDER BY average_score DESC NULLS LAST`,
+     [schoolId, className, term, session, resultType]
+   );
+-  for (let i = 0; i < rows.length; i++) {
+-    await query("UPDATE results SET position = $1 WHERE id = $2", [i + 1, rows[i].id]);
++  let rank = 0;
++  for (const row of rows) {
++    // Checklist-only reports (Pre-School / Kindergarten) have no average, so no position.
++    const position = row.average_score === null ? null : ++rank;
++    await query("UPDATE results SET position = $1 WHERE id = $2", [position, row.id]);
+   }
+ }
+ 
+@@ -142,9 +145,8 @@ router.post(
+       });
+     }
+ 
+-    const totalScore = subjects.reduce((sum, s) => sum + (Number(s.score) || 0), 0);
+-    const averageScore = subjects.length ? totalScore / subjects.length : 0;
+-    const { grade } = calculateGrade(averageScore);
++    const { totalScore, averageScore, overallGrade: grade } = summarizeResult(subjects, className, resultType);
++    const extraData = pickExtras(req.body);
+     const attendanceData = attendance || { opened: 0, present: 0, absent: 0 };
+ 
+     let insertedId;
+@@ -153,16 +155,18 @@ router.post(
+         `INSERT INTO results
+           (student_id, student_name, admission_number, class, term, session, result_type,
+            subjects, total_score, average_score, overall_grade, teacher_comment, principal_comment,
+-           published, attendance, affective_domain, psychomotor_skills, house, club, age, created_by, school_id)
+-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,FALSE,$14,$15,$16,$17,$18,$19,$20,$21)
++           published, attendance, affective_domain, psychomotor_skills, house, club, age, created_by, school_id,
++           extra_data)
++         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,FALSE,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+          RETURNING *`,
+         [
+           studentId, studentName, admissionNumber, className, term, session, resultType,
+-          JSON.stringify(subjects), totalScore, averageScore.toFixed(2), grade,
++          JSON.stringify(subjects), totalScore, averageScore, grade,
+           teacherComment || null, principalComment || null,
+           JSON.stringify(attendanceData),
+           JSON.stringify(affectiveDomain || {}), JSON.stringify(psychomotorSkills || {}),
+           house || null, club || null, age || null, req.user.id, req.user.schoolId,
++          JSON.stringify(extraData),
+         ]
+       );
+       insertedId = rows[0].id;
+@@ -201,6 +205,7 @@ router.post(
+         age: age || null,
+         created_by: req.user.id,
+         school_id: req.user.schoolId,
++        extra_data: extraData,
+       });
+       return res.status(201).json(fallbackRow);
+     }
+@@ -244,20 +249,21 @@ router.patch(
+     // never overwrite or clear it, so their copy of the field is ignored.
+     const principalComment = req.user.role === "admin" ? principalCommentRaw : undefined;
+ 
++    const extras = pickExtras(req.body);
++    const hasExtras = Object.keys(extras).length > 0;
++
+     if (isOverflowRow) {
+-      let totalScore = existing.total_score;
+-      let averageScore = existing.average_score;
+-      let overallGrade = existing.overall_grade;
+-      if (subjects) {
+-        totalScore = subjects.reduce((sum, s) => sum + (Number(s.score) || 0), 0);
+-        averageScore = subjects.length ? (totalScore / subjects.length).toFixed(2) : "0.00";
+-        overallGrade = calculateGrade(Number(averageScore)).grade;
+-      }
++      let summary = {
++        totalScore: existing.total_score,
++        averageScore: existing.average_score,
++        overallGrade: existing.overall_grade,
++      };
++      if (subjects) summary = summarizeResult(subjects, existing.class, existing.result_type);
+       const updated = await overflow.results.update(req.params.id, {
+         subjects: subjects || existing.subjects,
+-        total_score: totalScore,
+-        average_score: averageScore,
+-        overall_grade: overallGrade,
++        total_score: summary.totalScore,
++        average_score: summary.averageScore,
++        overall_grade: summary.overallGrade,
+         teacher_comment: teacherComment !== undefined ? teacherComment : existing.teacher_comment,
+         principal_comment: principalComment !== undefined ? principalComment : existing.principal_comment,
+         published: published !== undefined ? published : existing.published,
+@@ -267,6 +273,7 @@ router.patch(
+         house: house !== undefined ? house : existing.house,
+         club: club !== undefined ? club : existing.club,
+         age: age !== undefined ? age : existing.age,
++        extra_data: hasExtras ? { ...(existing.extra_data || {}), ...extras } : existing.extra_data,
+       });
+       return res.json(updated);
+     }
+@@ -276,10 +283,7 @@ router.patch(
+     let overallGrade = existing.overall_grade;
+ 
+     if (subjects) {
+-      totalScore = subjects.reduce((sum, s) => sum + (Number(s.score) || 0), 0);
+-      averageScore = subjects.length ? totalScore / subjects.length : 0;
+-      overallGrade = calculateGrade(averageScore).grade;
+-      averageScore = averageScore.toFixed(2);
++      ({ totalScore, averageScore, overallGrade } = summarizeResult(subjects, existing.class, existing.result_type));
+     }
+ 
+     const { rows } = await query(
+@@ -296,7 +300,8 @@ router.patch(
+          psychomotor_skills = COALESCE($10, psychomotor_skills),
+          house = COALESCE($11, house),
+          club = COALESCE($12, club),
+-         age = COALESCE($13, age)
++         age = COALESCE($13, age),
++         extra_data = COALESCE(extra_data, '{}'::jsonb) || COALESCE($15::jsonb, '{}'::jsonb)
+        WHERE id = $14 RETURNING *`,
+       [
+         subjects ? JSON.stringify(subjects) : null, totalScore, averageScore, overallGrade,
+@@ -305,6 +310,7 @@ router.patch(
+         affectiveDomain ? JSON.stringify(affectiveDomain) : null,
+         psychomotorSkills ? JSON.stringify(psychomotorSkills) : null,
+         house, club, age, req.params.id,
++        hasExtras ? JSON.stringify(extras) : null,
+       ]
+     );
+ 
