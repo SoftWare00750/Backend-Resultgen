@@ -1,17 +1,17 @@
 /**
- * One-off backfill: recomputes total / average / overall grade / position for
- * every stored result with the corrected rules (see src/utils/resultSummary.js).
+ * One-off backfill: recomputes total / average / overall grade / position for every
+ * stored result with the corrected rules (see summarizeResult in src/utils/grading.js).
  *
- *   node scripts/recompute-results.js            # apply
- *   node scripts/recompute-results.js --dry-run  # show what would change
+ *   node scripts/recompute-results.js --dry-run   # list what would change
+ *   node scripts/recompute-results.js             # apply
  *
- * Fixes results that were saved with a wrong "F" (CATs and Midterms graded
- * against the wrong maximum, fractional averages, Kindergarten checklists
- * stored as 0 / F). Safe to run more than once.
+ * Fixes results saved with a wrong "F": CATs and Midterms graded against the wrong
+ * maximum, fractional averages that fell between grade bands, and Kindergarten /
+ * Pre-School checklist reports stored as 0 / F. Safe to run more than once.
  */
 require("dotenv").config();
 const { pool } = require("../src/db/pool");
-const { summarizeResult } = require("../src/utils/resultSummary");
+const { summarizeResult } = require("../src/utils/grading");
 
 (async () => {
   const dry = process.argv.includes("--dry-run");
@@ -42,16 +42,16 @@ const { summarizeResult } = require("../src/utils/resultSummary");
   }
   if (!dry) {
     for (const g of groups.values()) {
-      const { rows: ranked } = await pool.query(
-        `SELECT id, average_score FROM results
-          WHERE school_id = $1 AND class = $2 AND term = $3 AND session = $4 AND result_type = $5
-            AND deleted_at IS NULL ORDER BY average_score DESC NULLS LAST`,
+      await pool.query(
+        `UPDATE results r SET position = ranked.pos
+           FROM (SELECT id, CASE WHEN average_score IS NULL THEN NULL
+                                 ELSE ROW_NUMBER() OVER (ORDER BY average_score DESC NULLS LAST, created_at ASC) END AS pos
+                   FROM results
+                  WHERE school_id = $1 AND class = $2 AND term = $3 AND session = $4 AND result_type = $5
+                    AND deleted_at IS NULL) ranked
+          WHERE r.id = ranked.id AND r.position IS DISTINCT FROM ranked.pos`,
         [g.school_id, g.class, g.term, g.session, g.result_type]
       );
-      let rank = 0;
-      for (const x of ranked) {
-        await pool.query("UPDATE results SET position = $1 WHERE id = $2", [x.average_score === null ? null : ++rank, x.id]);
-      }
     }
   }
   console.log(`${dry ? "Would update" : "Updated"} ${changed} of ${rows.length} results.`);

@@ -2,7 +2,7 @@ const router = require("express").Router();
 const { query } = require("../db/pool");
 const asyncHandler = require("../utils/asyncHandler");
 const { authenticate, requireRole } = require("../middleware/auth");
-const { calculateGrade, computeAverage } = require("../utils/grading");
+const { summarizeResult } = require("../utils/grading");
 const overflow = require("../utils/dbOverflow");
 const { isUuid } = require("../utils/isUuid");
 
@@ -15,10 +15,13 @@ router.use(authenticate);
  * up and exhaust the connection pool.
  */
 async function recalcPositions(schoolId, className, term, session, resultType) {
+  // Checklist-only reports (Pre-School / Kindergarten) have no average, so they get no position.
   await query(
     `UPDATE results r SET position = ranked.pos
        FROM (
-         SELECT id, ROW_NUMBER() OVER (ORDER BY average_score DESC NULLS LAST, created_at ASC) AS pos
+         SELECT id,
+                CASE WHEN average_score IS NULL THEN NULL
+                     ELSE ROW_NUMBER() OVER (ORDER BY average_score DESC NULLS LAST, created_at ASC) END AS pos
            FROM results
           WHERE school_id = $1 AND class = $2 AND term = $3 AND session = $4 AND result_type = $5
             AND deleted_at IS NULL
@@ -31,7 +34,7 @@ async function recalcPositions(schoolId, className, term, session, resultType) {
 // Report-sheet extras that live in results.extra_data (see schema.sql).
 const EXTRA_KEYS = [
   "gender", "dob", "height", "weight", "favColor", "classSize", "sessionAverage",
-  "gradingScaleVariant", "checklistDomains", "ratedDomains",
+  "gradingScaleVariant", "checklistDomains",
 ];
 
 /** Picks the whitelisted extras from `extraData` and/or top-level body keys. */
@@ -166,9 +169,7 @@ router.post(
       });
     }
 
-    const totalScore = subjects.reduce((sum, s) => sum + (Number(s.score) || 0), 0);
-    const averageScore = computeAverage(subjects);
-    const { grade } = calculateGrade(averageScore);
+    const { totalScore, averageScore, overallGrade: grade } = summarizeResult(subjects, className, resultType);
     const extras = pickExtras(req.body);
     const attendanceData = attendance || { opened: 0, present: 0, absent: 0 };
 
@@ -183,7 +184,7 @@ router.post(
          RETURNING *`,
         [
           studentId, studentName, admissionNumber, className, term, session, resultType,
-          JSON.stringify(subjects), totalScore, averageScore.toFixed(2), grade,
+          JSON.stringify(subjects), totalScore, averageScore, grade,
           teacherComment || null, principalComment || null,
           JSON.stringify(attendanceData),
           JSON.stringify(affectiveDomain || {}), JSON.stringify(psychomotorSkills || {}),
@@ -286,9 +287,9 @@ router.patch(
       let averageScore = existing.average_score;
       let overallGrade = existing.overall_grade;
       if (subjects) {
-        totalScore = subjects.reduce((sum, s) => sum + (Number(s.score) || 0), 0);
-        averageScore = computeAverage(subjects).toFixed(2);
-        overallGrade = calculateGrade(Number(averageScore)).grade;
+        ({ totalScore, averageScore, overallGrade } = summarizeResult(
+          subjects, newClass !== undefined ? newClass : existing.class,
+          resultType !== undefined ? resultType : existing.result_type));
       }
       const updated = await overflow.results.update(req.params.id, {
         subjects: subjects || existing.subjects,
@@ -320,10 +321,10 @@ router.patch(
     let overallGrade = existing.overall_grade;
 
     if (subjects) {
-      totalScore = subjects.reduce((sum, s) => sum + (Number(s.score) || 0), 0);
-      const avg = computeAverage(subjects);
-      overallGrade = calculateGrade(avg).grade;
-      averageScore = avg.toFixed(2);
+      // Graded against the class + result type this save leaves the result in (header fixes may change them).
+      ({ totalScore, averageScore, overallGrade } = summarizeResult(
+        subjects, newClass !== undefined ? newClass : existing.class,
+        resultType !== undefined ? resultType : existing.result_type));
     }
 
     const { rows } = await query(

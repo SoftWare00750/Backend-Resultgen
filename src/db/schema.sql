@@ -496,10 +496,21 @@ CREATE TRIGGER trg_bills_updated_at BEFORE UPDATE ON bills
 -- MIGRATION: results.extra_data
 -- Report-sheet extras that are not first-class columns: gender, dob, height,
 -- weight, favColor, classSize, sessionAverage, gradingScaleVariant and — most
--- importantly for Nursery / Pre-School sheets — ratedDomains (Nursery 4-3-2-1
--- ratings) and checklistDomains (Pre-School E/S/N checklist). Both the web and
+-- importantly for Pre-School / Kindergarten sheets — checklistDomains (the 1-5
+-- skills checklist). Both the web and
 -- mobile apps send these, but the API previously dropped them, so every sheet
 -- rendered the generic defaults instead of what the teacher entered.
 -- ---------------------------------------------------------------------------
 ALTER TABLE results ADD COLUMN IF NOT EXISTS extra_data JSONB NOT NULL DEFAULT '{}';
 CREATE INDEX IF NOT EXISTS idx_results_school_class ON results(school_id, class, term, session, result_type);
+
+-- ---------------------------------------------------------------------------
+-- MIGRATION: ungraded (checklist-only) results
+-- Pre-School / Kindergarten reports are a skills checklist with no scored
+-- subjects. They used to be stored as 0 / "F"; they have nothing to grade, so
+-- clear the bogus average, grade and position. (Idempotent.)
+-- ---------------------------------------------------------------------------
+UPDATE results
+   SET average_score = NULL, overall_grade = NULL, position = NULL
+ WHERE subjects = '[]'::jsonb
+   AND (overall_grade = 'F' OR average_score = 0);
