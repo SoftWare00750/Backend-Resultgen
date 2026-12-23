@@ -118,8 +118,19 @@ function splitSqlStatements(sql) {
 async function runMigrations() {
   const sql = fs.readFileSync(path.join(__dirname, "schema.sql"), "utf8");
   const statements = splitSqlStatements(sql);
-  for (const statement of statements) {
-    await pool.query(statement);
+  // The shared pool enforces a statement/query timeout so request handlers can
+  // never hang (see pool.js). A schema change on a large table (index build,
+  // backfill) can legitimately take longer, so migrations run on one dedicated
+  // connection with those limits switched off.
+  const client = await pool.connect();
+  try {
+    await client.query("SET statement_timeout = 0");
+    if (client.connectionParameters) client.connectionParameters.query_timeout = 0;
+    for (const statement of statements) {
+      await client.query(statement);
+    }
+  } finally {
+    client.release();
   }
 }
 

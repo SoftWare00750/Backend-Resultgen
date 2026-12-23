@@ -20,7 +20,23 @@ const billRoutes = require("./routes/bills");
 const appConfigRoutes = require("./routes/appConfig");
 const mobileVersionGate = require("./middleware/mobileVersionGate");
 
+const { pool, query } = require("./db/pool");
+
+// ── Process-level safety nets ───────────────────────────────────────────────
+// A single stray rejected promise (e.g. a failed fire-and-forget email or
+// Sheets call) must never take the API down or leave it in a half-dead state.
+process.on("unhandledRejection", (reason) => {
+  console.error("[process] Unhandled promise rejection:", reason);
+});
+process.on("uncaughtException", (err) => {
+  console.error("[process] Uncaught exception — exiting so the host restarts a clean process:", err);
+  // Give logs a moment to flush, then let Render/PM2/Docker restart us.
+  setTimeout(() => process.exit(1), 500).unref();
+});
+
 const app = express();
+// Render (and most PaaS) sit behind a proxy.
+app.set("trust proxy", 1);
 
 // Allow multiple origins: the env var + common Vercel preview patterns
 const allowedOrigins = new Set(
@@ -62,6 +78,23 @@ app.use(
   })
 );
 
+// Hard per-request deadline. If anything downstream stalls (DB, Sheets, SMTP,
+// Paystack) the client gets a clear 503 instead of a connection that hangs
+// until the mobile app's own 30s timeout fires.
+const REQUEST_TIMEOUT_MS = parseInt(process.env.REQUEST_TIMEOUT_MS || "25000", 10);
+app.use((req, res, next) => {
+  const timer = setTimeout(() => {
+    if (!res.headersSent) {
+      console.error(`[timeout] ${req.method} ${req.originalUrl} exceeded ${REQUEST_TIMEOUT_MS}ms`);
+      res.status(503).json({ error: "The server took too long to respond. Please try again." });
+    }
+  }, REQUEST_TIMEOUT_MS);
+  const clear = () => clearTimeout(timer);
+  res.on("finish", clear);
+  res.on("close", clear);
+  next();
+});
+
 // Root route — confirms the API is live
 app.get("/", (req, res) => {
   res.json({
@@ -76,6 +109,17 @@ app.get("/", (req, res) => {
 app.get("/health", (req, res) =>
   res.json({ status: "ok", time: new Date().toISOString() })
 );
+
+// Deeper health check that also proves the database connection is alive.
+// Point an uptime monitor / Render's health check at this one.
+app.get("/health/db", async (req, res) => {
+  try {
+    await query("SELECT 1");
+    res.json({ status: "ok", db: "up", time: new Date().toISOString(), pool: { total: pool.totalCount, idle: pool.idleCount, waiting: pool.waitingCount } });
+  } catch (err) {
+    res.status(503).json({ status: "degraded", db: "down", error: err.message });
+  }
+});
 
 // Mobile ads/update gate + remote config (see middleware/mobileVersionGate.js)
 app.use("/api", mobileVersionGate);
@@ -141,10 +185,52 @@ function logIntegrationStatus() {
 // been updated to add multi-tenancy (the `schools` table) but that change
 // was never applied to the deployed database because `npm run migrate` is a
 // separate manual step that's easy to forget after a deploy.
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// A transient DB hiccup at boot (Render restarting Postgres, cold network)
+// used to kill the process on the first failure. Retry a few times first.
+async function withRetry(label, fn, attempts = 5) {
+  let lastErr;
+  for (let i = 1; i <= attempts; i++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      console.error(`${label} failed (attempt ${i}/${attempts}): ${err.message}`);
+      if (i < attempts) await sleep(Math.min(2000 * i, 8000));
+    }
+  }
+  throw lastErr;
+}
+
+// Keeps the service and its DB connections warm.
+//  - Render's free tier spins an instance down after ~15 min without inbound
+//    traffic; the next user then waits 30-60s (the app looks "stopped").
+//    Pinging our own PUBLIC url counts as inbound traffic, so it stays up.
+//  - A cheap SELECT 1 every few minutes stops pooled connections going stale.
+// RENDER_EXTERNAL_URL is set automatically by Render; use SELF_PING_URL
+// elsewhere. Set KEEP_ALIVE=false to disable.
+function startKeepAlive() {
+  if (process.env.KEEP_ALIVE === "false") return;
+
+  setInterval(() => {
+    query("SELECT 1").catch((err) => console.warn("[keep-alive] DB ping failed:", err.message));
+  }, 4 * 60 * 1000).unref();
+
+  const base = (process.env.SELF_PING_URL || process.env.RENDER_EXTERNAL_URL || "").replace(/\/$/, "");
+  if (!base) return;
+  setInterval(() => {
+    fetch(`${base}/health`, { signal: AbortSignal.timeout(15000) }).catch((err) =>
+      console.warn("[keep-alive] self ping failed:", err.message)
+    );
+  }, 10 * 60 * 1000).unref();
+  console.log(`♻️  Keep-alive pinging ${base}/health every 10 minutes`);
+}
+
 async function start() {
   try {
     console.log("Running database migrations...");
-    await runMigrations();
+    await withRetry("Database migration", runMigrations);
     console.log("✅ Database schema is up to date.");
   } catch (err) {
     console.error("❌ Database migration failed on boot:", err.message);
@@ -165,10 +251,32 @@ async function start() {
     console.error("⚠️  Central Admin auto-seed failed:", err.message);
   }
 
-  app.listen(PORT, () => {
+  const server = app.listen(PORT, () => {
     console.log(`🚀 RGS backend listening on http://localhost:${PORT}`);
     logIntegrationStatus();
+    startKeepAlive();
   });
+
+  // Node closes idle keep-alive sockets after 5s by default, but Render's load
+  // balancer reuses them for ~60s -> intermittent 502s / "stuck" requests.
+  // Keep ours open longer than the proxy's (and headersTimeout > keepAlive).
+  server.keepAliveTimeout = 65 * 1000;
+  server.headersTimeout = 66 * 1000;
+  server.requestTimeout = 60 * 1000;
+
+  let shuttingDown = false;
+  const shutdown = (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`${signal} received — shutting down gracefully...`);
+    server.close(async () => {
+      try { await pool.end(); } catch { /* ignore */ }
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 10000).unref();
+  };
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("SIGINT"));
 }
 
 start();

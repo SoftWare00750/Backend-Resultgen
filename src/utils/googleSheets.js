@@ -29,6 +29,10 @@
 
 const { google } = require("googleapis");
 
+// Every Google API call gets a hard timeout so a stalled Sheets/Drive request
+// can't hang a results request indefinitely.
+google.options({ timeout: 15000 });
+
 const SPREADSHEET_TITLE =
   process.env.GOOGLE_SHEETS_SPREADSHEET_TITLE || "RGS Overflow Storage";
 

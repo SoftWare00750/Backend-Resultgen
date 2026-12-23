@@ -116,3 +116,26 @@ requires `Authorization: Bearer <token>` (JWT issued at login/register).
 Replace the calls in `src/lib/services/*.ts` (which currently read/write `localStorage`)
 with `fetch` calls to this API, attaching the JWT from login in an `Authorization` header.
 Set `NEXT_PUBLIC_API_URL=http://localhost:4000/api` in the frontend's `.env.local`.
+
+## Reliability notes (keeping the API responsive on Render)
+
+The API used to "stop responding a while after running". The usual causes were
+idle Postgres connections being dropped silently (so queries hung forever),
+a tiny connection pool, and Render's free tier spinning the service down
+after ~15 minutes without traffic. What now protects against that:
+
+- `src/db/pool.js` — TCP keep-alive, idle connections recycled after 10 s,
+  statement/query timeouts, a pool of 10, one automatic retry for reads that
+  hit a dead connection. Tunable with `PG_POOL_MAX`, `PG_QUERY_TIMEOUT_MS`,
+  `PG_IDLE_TIMEOUT_MS`.
+- `src/server.js` — per-request deadline (`REQUEST_TIMEOUT_MS`, default 25 s →
+  503 instead of hanging), keep-alive timeouts longer than Render's proxy,
+  process-level error handlers, graceful shutdown, migration retries at boot.
+- Keep-warm — the server pings its own public URL every 10 minutes
+  (`RENDER_EXTERNAL_URL`, or `SELF_PING_URL` elsewhere; `KEEP_ALIVE=false`
+  disables it) and runs `SELECT 1` every 4 minutes.
+- `GET /health/db` proves the database connection is alive — point Render's
+  health check (and any uptime monitor, e.g. UptimeRobot every 5 min) at it.
+- Slow third-party calls (Paystack, Google APIs) have hard timeouts.
+- Saving a result re-ranks the class with a single SQL statement instead of
+  one UPDATE per student.
