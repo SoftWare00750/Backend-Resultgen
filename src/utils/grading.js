@@ -53,18 +53,59 @@ const round2 = (n) => Math.round(n * 100) / 100;
  */
 function summarizeResult(subjects, className, resultType) {
   const list = Array.isArray(subjects) ? subjects : [];
-  if (list.length === 0) return { totalScore: 0, averageScore: null, overallGrade: null };
+
+  // Exclude checklist entries and missing scores.
+  // A genuine numerical score of 0 remains valid.
+  const scoredSubjects = list.filter((s) => {
+    if (!s || s.score === null || s.score === undefined) {
+      return false;
+    }
+
+    if (typeof s.score === "string" && s.score.trim() === "") {
+      return false;
+    }
+
+    if (
+      typeof s.score !== "number" &&
+      typeof s.score !== "string"
+    ) {
+      return false;
+    }
+
+    return Number.isFinite(Number(s.score));
+  });
+
+  if (scoredSubjects.length === 0) {
+    return {
+      totalScore: 0,
+      averageScore: null,
+      overallGrade: null,
+    };
+  }
+
   const fallbackMax = maxPerSubject(className, resultType);
+
   let total = 0;
   let pctSum = 0;
-  for (const s of list) {
-    const score = Number(s && s.score) || 0;
-    const max = Number(s && s.obtainable) > 0 ? Number(s.obtainable) : fallbackMax;
+
+  for (const s of scoredSubjects) {
+    const score = Number(s.score);
+
+    const max =
+      Number(s.obtainable) > 0
+        ? Number(s.obtainable)
+        : fallbackMax;
+
     total += score;
     pctSum += Math.min(100, (score / max) * 100);
   }
-  const pct = pctSum / list.length;
-  return { totalScore: round2(total), averageScore: round2(pct), overallGrade: calculateGrade(pct).grade };
-}
 
+  const pct = pctSum / scoredSubjects.length;
+
+  return {
+    totalScore: round2(total),
+    averageScore: round2(pct),
+    overallGrade: calculateGrade(pct).grade,
+  };
+}
 module.exports = { GRADING_SCALE, calculateGrade, getReportStyle, maxPerSubject, summarizeResult };
